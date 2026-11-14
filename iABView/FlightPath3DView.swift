@@ -14,6 +14,10 @@ private typealias PlatformViewRepresentable = UIViewRepresentable
 
 struct FlightPath3DView: View {
     let model: FlightViewModel
+    /// Incrustation (layout 2 sur iPad) : mêmes informations, affichées en plus petit
+    /// pour laisser la trajectoire lisible.
+    var isCompact = false
+    private var overlayScale: CGFloat { isCompact ? 0.6 : 1 }
     @Environment(\.colorScheme) private var colorScheme
     @State private var cachedLoadSamples: [FlightSample] = []
     @State private var lastLoadSamplesCacheTime: TimeInterval = -.infinity
@@ -79,20 +83,25 @@ struct FlightPath3DView: View {
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .topLeading) {
-            HStack(alignment: .top, spacing: 8) {
-                FlightPathGScale(loadFactor: model.currentSignedLoadFactor)
-                    .frame(width: 170)
+            GeometryReader { proxy in
+                HStack(alignment: .top, spacing: 8) {
+                    FlightPathGScale(loadFactor: model.currentSignedLoadFactor)
+                        .frame(width: 170)
 
-                FlightPathLoadHistory(
-                    samples: cachedLoadSamples,
-                    currentTime: lastLoadSamplesCacheTime,
-                    mountingPitch: model.mountingPitch
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 86)
+                    FlightPathLoadHistory(
+                        samples: cachedLoadSamples,
+                        currentTime: lastLoadSamplesCacheTime,
+                        mountingPitch: model.mountingPitch
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 86)
+                }
+                // Incrustation : même contenu, réduit ; la largeur est agrandie d'autant pour
+                // que, une fois réduit, le bloc occupe toute la largeur disponible.
+                .frame(width: proxy.size.width / overlayScale, alignment: .leading)
+                .scaleEffect(overlayScale, anchor: .topLeading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
+            .padding(isCompact ? 6 : 12)
             .allowsHitTesting(false)
         }
         .onAppear(perform: refreshLoadSamplesCacheIfNeeded)
@@ -100,7 +109,8 @@ struct FlightPath3DView: View {
         .overlay(alignment: .bottomLeading) {
             if model.currentSample?.gps2 != nil {
                 FlightPathGPSLegend()
-                .padding(12)
+                .scaleEffect(overlayScale, anchor: .bottomLeading)
+                .padding(isCompact ? 6 : 12)
                 .allowsHitTesting(false)
             }
         }
@@ -128,7 +138,8 @@ struct FlightPath3DView: View {
                     }
                 }
             }
-            .padding(12)
+            .scaleEffect(overlayScale, anchor: .bottomTrailing)
+            .padding(isCompact ? 6 : 12)
             .allowsHitTesting(false)
         }
         .background(backgroundColor)

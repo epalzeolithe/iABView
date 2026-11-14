@@ -1043,7 +1043,13 @@ struct FlightWorkspace: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .padding(6)
 
-                    flightPathPane
+                    // Allégé sur iPad uniquement (l'encart y est trop chargé par les jauges).
+                    #if os(macOS)
+                    let compactFlightPath = false
+                    #else
+                    let compactFlightPath = true
+                    #endif
+                    flightPathPane(isCompact: compactFlightPath)
                         .frame(width: insetWidth, height: insetHeight)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                         .padding(6)
@@ -1324,7 +1330,7 @@ struct FlightWorkspace: View {
             .frame(width: horizonSize, height: horizonSize * 2 + 8)
             .frame(maxHeight: .infinity)
 
-            flightPathPane
+            flightPathPane()
                 .frame(minWidth: 220, maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
                 .layoutPriority(1)
@@ -1386,9 +1392,9 @@ struct FlightWorkspace: View {
         #endif
     }
 
-    private var flightPathPane: some View {
+    private func flightPathPane(isCompact: Bool = false) -> some View {
         ZStack(alignment: .bottom) {
-            FlightPath3DView(model: model)
+            FlightPath3DView(model: model, isCompact: isCompact)
         }
         .clipShape(RoundedRectangle(cornerRadius: 7))
         #if !os(macOS)
