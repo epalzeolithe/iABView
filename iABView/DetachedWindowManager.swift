@@ -128,7 +128,7 @@ struct DetachedVideoView: View {
     var body: some View {
         VideoPane(
             title: isFront ? "Caméra avant" : "Caméra arrière",
-            player: isFront ? model.displayedFrontPlayer : model.displayedBackPlayer,
+            player: model.isVideo360Enabled ? model.player360 : (isFront ? model.displayedFrontPlayer : model.displayedBackPlayer),
             timestamp: model.currentSample?.timestamp,
             elapsedTime: model.currentTime,
             previousBookmark: model.previousBookmarkName,
@@ -136,8 +136,13 @@ struct DetachedVideoView: View {
             flightSample: model.currentSample,
             showsFlightData: isFront,
             mountingPitch: model.mountingPitch,
-            isCameraInverted: model.isCameraInverted
+            isCameraInverted: model.isCameraInverted,
+            isVideo360: model.isVideo360Enabled,
+            video360InitialYaw: isFront ? 0 : 180,
+            video360Offset: model.video360DynamicOffset,
+            video360YawPreset: isFront ? model.video360FrontPreset : model.video360BackPreset
         )
+        .id(model.isVideo360Enabled)
     }
 }
 

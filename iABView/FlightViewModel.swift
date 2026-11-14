@@ -99,6 +99,8 @@ final class FlightViewModel {
     /// Suivi 360° dynamique : les accélérations décalent légèrement le tangage et l'inclinaison
     /// du regard, comme une tête soumise au facteur de charge (chase cam vue de l'intérieur).
     private(set) var isVideo360DynamicEnabled = false
+    /// Faux dans les layouts qui imposent une vue 360° fixe (layout 3).
+    private(set) var isVideo360DynamicAllowed = true
 
     let frontPlayer = AVPlayer()
     let backPlayer = AVPlayer()
@@ -120,6 +122,8 @@ final class FlightViewModel {
     private var lastDriftSeekTime: TimeInterval = 0
     private let videoDriftSeekThreshold: TimeInterval = 0.15
     private let videoDriftSeekCooldown: TimeInterval = 1.0
+    private let video360DriftSeekThreshold: TimeInterval = 0.3
+    private let video360DriftSeekCooldown: TimeInterval = 3.0
 
     init() {
         self.recentBundles = loadRecentBundles()
@@ -198,6 +202,7 @@ final class FlightViewModel {
     }
 
     var videoSynchronizationError: TimeInterval {
+        guard !isVideo360Enabled else { return 0 }
         let frontTime = frontPlayer.currentTime().seconds
         let backTime = backPlayer.currentTime().seconds
         guard frontTime.isFinite, backTime.isFinite else { return 0 }
@@ -667,16 +672,61 @@ final class FlightViewModel {
         guard target != isVideo360Enabled else { return }
         isVideo360Enabled = target
         // Le suivi dynamique s'active avec la vue 360° ; on peut ensuite le couper seul.
-        isVideo360DynamicEnabled = target
+        isVideo360DynamicEnabled = target && isVideo360DynamicAllowed
         if target {
             sync360Player(playing: isPlaying)
         } else {
             player360.pause()
         }
+        updateVideoDecoding()
+    }
+
+    /// Avec la vue 360° les caméras avant et arrière ne sont plus affichées : on arrête de décoder leur image.
+    /// La vidéo avant garde sa piste audio, qui reste l'horloge de lecture ; l'arrière est mise en pause.
+    /// En quittant la 360°, l'arrière est recalée sur l'avant puis relancée si besoin.
+    private func updateVideoDecoding() {
+        let isOnly360 = isVideo360Enabled
+        setVideoTracksEnabled(!isOnly360, in: frontPlayer)
+        setVideoTracksEnabled(!isOnly360, in: backPlayer)
+        guard backPlayer.currentItem != nil else { return }
+        if isOnly360 {
+            backPlayer.pause()
+        } else {
+            let target = CMTime(seconds: max(0, currentVideoTime + backVideoOffset), preferredTimescale: 600)
+            backPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            if isPlaying {
+                backPlayer.playImmediately(atRate: 1)
+            }
+        }
+    }
+
+    private func setVideoTracksEnabled(_ isEnabled: Bool, in player: AVPlayer) {
+        for track in player.currentItem?.tracks ?? [] where track.assetTrack?.mediaType == .video {
+            track.isEnabled = isEnabled
+        }
     }
 
     func setVideo360DynamicEnabled(_ isEnabled: Bool) {
-        isVideo360DynamicEnabled = isEnabled
+        isVideo360DynamicEnabled = isEnabled && isVideo360DynamicAllowed
+    }
+
+    /// Layout 3 : la vue 360° est activée d'office dès qu'elle est disponible (y compris quand la
+    /// validation de `video360.mp4` se termine après l'ouverture du vol). Quitter le layout ne la coupe pas.
+    func setVideo360EnabledByDefault(_ isDefault: Bool) {
+        isVideo360EnabledByDefault = isDefault
+        if isDefault && hasVideo360 { setVideo360Enabled(true) }
+    }
+
+    private var isVideo360EnabledByDefault = false
+
+    func setVideo360DynamicAllowed(_ isAllowed: Bool) {
+        isVideo360DynamicAllowed = isAllowed
+        if isAllowed {
+            // Retour à un layout qui le permet : le suivi accompagne de nouveau la vue 360°.
+            isVideo360DynamicEnabled = isVideo360Enabled
+        } else {
+            isVideo360DynamicEnabled = false
+        }
     }
 
     /// Presets ponctuels de la croix de boutons, un par vidéo 360° : `revision` change à chaque appui.
@@ -774,6 +824,21 @@ final class FlightViewModel {
         bookmarks = FlightBundleLoader.loadBookmarks(
             from: bundleURL.appendingPathComponent("bookmark.csv")
         )
+        adoptFigureCodes(from: bookmarks)
+    }
+
+    /// Les codes enregistrés dans bookmark.csv alimentent les associations locales (sans écraser celles de l'appareil),
+    /// pour que les figures s'affichent sur un appareil qui n'a pas encore appris ces textes.
+    private func adoptFigureCodes(from bookmarks: [FlightBookmark]) {
+        for bookmark in bookmarks {
+            guard let code = bookmark.figureCode, AerobaticFigureLibrary.code(for: bookmark.name) == nil else { continue }
+            AerobaticFigureLibrary.learn(name: bookmark.name, code: code)
+        }
+    }
+
+    /// Réécrit bookmark.csv avec les codes de figure courants (après un changement d'association).
+    func saveBookmarksFigures() {
+        saveBookmarks(silent: true)
     }
 
     func openBookmarksFile() {
@@ -861,7 +926,7 @@ final class FlightViewModel {
                 seek(to: 0)
             }
             frontPlayer.playImmediately(atRate: 1)
-            if backPlayer.currentItem != nil {
+            if backPlayer.currentItem != nil, !isVideo360Enabled {
                 backPlayer.playImmediately(atRate: 1)
             }
             if isVideo360Enabled, player360.currentItem != nil {
@@ -887,7 +952,9 @@ final class FlightViewModel {
                 if let value = model.value { value.pendingSeekCount = max(0, value.pendingSeekCount - 1) }
             }
         }
-        backPlayer.seek(to: backTarget, toleranceBefore: .zero, toleranceAfter: .zero)
+        if !isVideo360Enabled {
+            backPlayer.seek(to: backTarget, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
         if isVideo360Enabled {
             player360.seek(to: frontTarget, toleranceBefore: .zero, toleranceAfter: .zero)
         }
@@ -940,6 +1007,11 @@ final class FlightViewModel {
         bundleURL = bundle.url
         rawSamples = bundle.samples
         bookmarks = bundle.bookmarks
+        adoptFigureCodes(from: bundle.bookmarks)
+        // Fichier existant sans codes alors que l'appareil connaît des associations : on les y inscrit une fois.
+        if bundle.bookmarks.contains(where: { $0.figureCode == nil && AerobaticFigureLibrary.code(for: $0.name) != nil }) {
+            saveBookmarks(silent: true)
+        }
         metar = bundle.metar
         currentIndex = 0
         playbackCorrectionCount = 0
@@ -1053,6 +1125,8 @@ final class FlightViewModel {
             hasVideo360 = isValid
             if !isValid {
                 player360.replaceCurrentItem(with: nil)
+            } else if isVideo360EnabledByDefault {
+                setVideo360Enabled(true)
             }
         }
     }
@@ -1189,7 +1263,7 @@ final class FlightViewModel {
     // in one step instead of requiring several frames to be decoded — the
     // combination that used to make corrections "pump" back-to-back.
     private func correctVideoDrift(frontTime: TimeInterval) {
-        guard isPlaying, backPlayer.currentItem != nil, !isCorrectingVideoDrift else { return }
+        guard isPlaying, !isVideo360Enabled, backPlayer.currentItem != nil, !isCorrectingVideoDrift else { return }
         let expectedBackTime = max(0, frontTime + backVideoOffset)
         let actualBackTime = backPlayer.currentTime().seconds
         guard actualBackTime.isFinite, abs(actualBackTime - expectedBackTime) > videoDriftSeekThreshold else {
@@ -1220,14 +1294,15 @@ final class FlightViewModel {
     private func correct360Drift(frontTime: TimeInterval) {
         guard isPlaying, isVideo360Enabled, player360.currentItem != nil, !isCorrecting360Drift else { return }
         let actualTime = player360.currentTime().seconds
-        guard actualTime.isFinite, abs(actualTime - frontTime) > videoDriftSeekThreshold else { return }
+        // Un seek dans un flux 360° (GOP long) fige l'image : seuil et délai plus larges que pour la caméra arrière.
+        guard actualTime.isFinite, abs(actualTime - frontTime) > video360DriftSeekThreshold else { return }
 
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - last360DriftSeekTime > videoDriftSeekCooldown else { return }
+        guard now - last360DriftSeekTime > video360DriftSeekCooldown else { return }
         last360DriftSeekTime = now
 
         let target = CMTime(seconds: frontTime, preferredTimescale: 600)
-        let tolerance = CMTime(seconds: 0.1, preferredTimescale: 600)
+        let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
         isCorrecting360Drift = true
         let model = WeakFlightViewModel(self)
         player360.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { _ in
@@ -1237,11 +1312,13 @@ final class FlightViewModel {
         }
     }
 
-    private func saveBookmarks() {
+    private func saveBookmarks(silent: Bool = false) {
         guard let bundleURL else { return }
-        let header = "time,name,frame\n"
+        let header = "time,name,frame,figure\n"
         let body = bookmarks.map {
-            "\($0.displayTime),\(CSVParser.escape($0.name)),\($0.frame)"
+            // L'association locale prime ; à défaut on conserve le code déjà présent dans le fichier.
+            let code = AerobaticFigureLibrary.code(for: $0.name) ?? $0.figureCode ?? ""
+            return "\($0.displayTime),\(CSVParser.escape($0.name)),\($0.frame),\(code)"
         }.joined(separator: "\n")
         do {
             try (header + body + "\n").write(
@@ -1250,6 +1327,7 @@ final class FlightViewModel {
                 encoding: .utf8
             )
         } catch {
+            guard !silent else { return }
             errorMessage = "Impossible d’enregistrer les favoris : \(error.localizedDescription)"
         }
     }

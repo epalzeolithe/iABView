@@ -585,7 +585,7 @@ enum ABVEditorPipeline {
 
         let bookmarkURL = source.appendingPathComponent("bookmark.csv")
         guard let bookmarkText = try? String(contentsOf: bookmarkURL, encoding: .utf8) else { return }
-        var kept = ["time,name,frame"]
+        var kept = ["time,name,frame,figure"]
         for row in CSVParser.rows(in: bookmarkText).dropFirst() where row.count >= 3 {
             guard let frame = Int(row[2]) else { continue }
             let time = Double(frame) / frameRate
@@ -595,7 +595,8 @@ enum ABVEditorPipeline {
                                + Int((offsets[index] * frameRate).rounded()))
             let name = row[1].contains(",") || row[1].contains("\"")
                 ? "\"" + row[1].replacingOccurrences(of: "\"", with: "\"\"") + "\"" : row[1]
-            kept.append("\(newTime.clockString),\(name),\(newFrame)")
+            let figure = row.count >= 4 ? row[3] : ""
+            kept.append("\(newTime.clockString),\(name),\(newFrame),\(figure)")
         }
         try (kept.joined(separator: "\n") + "\n")
             .write(to: output.appendingPathComponent("bookmark.csv"), atomically: true, encoding: .utf8)

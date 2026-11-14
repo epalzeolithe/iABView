@@ -331,6 +331,10 @@ struct ABVCreatorView: View {
 
                 Spacer()
 
+                Button("Ouvrir ABView", systemImage: "airplane") {
+                    openWindow(id: "abview")
+                }
+
                 Button("Effacer") {
                     model.reset()
                 }

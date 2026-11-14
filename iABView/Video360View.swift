@@ -1,4 +1,6 @@
 import AVFoundation
+import CoreVideo
+import Metal
 import SceneKit
 import SwiftUI
 #if os(macOS)
@@ -65,6 +67,7 @@ struct Video360View: PlatformViewRepresentable {
         view.autoenablesDefaultLighting = false
         view.antialiasingMode = .none
         view.preferredFramesPerSecond = 30
+        context.coordinator.view = view
         // La texture vidéo n'est rafraîchie que lorsque SceneKit redessine.
         view.rendersContinuously = true
         view.isPlaying = true
@@ -85,6 +88,8 @@ struct Video360View: PlatformViewRepresentable {
         private let dynamicNode = SCNNode()
         private let sphereMaterial = SCNMaterial()
         private weak var player: AVPlayer?
+        weak var view: SCNView?
+        private var textureFeeder: Video360TextureFeeder?
 
         /// Angles en degrés : lacet autour de la verticale, tangage borné à ±89°.
         private let initialYaw: CGFloat
@@ -106,7 +111,7 @@ struct Video360View: PlatformViewRepresentable {
             self.presetRevision = presetRevision
             super.init()
             let sphere = SCNSphere(radius: 10)
-            sphere.segmentCount = 96
+            sphere.segmentCount = 56
             // Vue depuis l'intérieur : on dessine les faces arrière, et on retourne la texture
             // horizontalement pour qu'elle ne soit pas vue en miroir.
             sphereMaterial.cullMode = .front
@@ -126,12 +131,24 @@ struct Video360View: PlatformViewRepresentable {
             yawNode.addChildNode(dynamicNode)
             scene.rootNode.addChildNode(yawNode)
             applyOrientation()
+            textureFeeder = Video360TextureFeeder(material: sphereMaterial, dynamicNode: dynamicNode)
         }
 
         func setPlayer(_ player: AVPlayer) {
             guard self.player !== player else { return }
             self.player = player
-            sphereMaterial.diffuse.contents = player
+            // Les images arrivent par `AVPlayerItemVideoOutput` en texture Metal, sans recopie par SceneKit.
+            textureFeeder?.setPlayer(player)
+            view?.delegate = textureFeeder
+            matchRenderRate(to: player)
+        }
+
+        /// Cadence de rendu calée sur celle de la vidéo : 30 i/s sur une vidéo 60 i/s sauterait une image sur deux.
+        private func matchRenderRate(to player: AVPlayer) {
+            guard let track = player.currentItem?.asset.tracks(withMediaType: .video).first else { return }
+            let rate = Int(track.nominalFrameRate.rounded())
+            guard rate > 0 else { return }
+            view?.preferredFramesPerSecond = min(60, max(24, rate))
         }
 
         /// Déplacement du pointeur en points ; le nombre de degrés par point suit le champ de vision
@@ -143,19 +160,12 @@ struct Video360View: PlatformViewRepresentable {
             applyOrientation()
         }
 
-        /// Les échantillons arrivent par à-coups : une courte animation lisse les variations.
+        /// Les échantillons arrivent à ~15 Hz : le lissage vers cette cible se fait à chaque image de rendu
+        /// (voir `Video360TextureFeeder`), sans relancer d'animation SceneKit à chaque échantillon.
         func setDynamicOffset(_ offset: Video360Offset) {
             guard offset != dynamicOffset else { return }
             dynamicOffset = offset
-            SCNTransaction.begin()
-            SCNTransaction.animationDuration = 0.35
-            SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeOut)
-            dynamicNode.eulerAngles = SCNVector3(
-                CGFloat(offset.pitch * .pi / 180),
-                0,
-                CGFloat(-offset.roll * .pi / 180)
-            )
-            SCNTransaction.commit()
+            textureFeeder?.setTarget(offset)
         }
 
         func setFieldOfView(_ value: CGFloat) {
@@ -230,6 +240,114 @@ struct Video360View: PlatformViewRepresentable {
             reset()
         }
         #endif
+    }
+}
+
+/// Alimente la sphère en images : chaque rendu SceneKit récupère la dernière image décodée
+/// (`AVPlayerItemVideoOutput`, BGRA compatible Metal) et l'expose comme texture Metal sans copie.
+private final class Video360TextureFeeder: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
+    private let material: SCNMaterial
+    private let dynamicNode: SCNNode
+    private let lock = NSLock()
+    /// Décalage visé (écrit par le fil principal) et décalage affiché, lissé image par image.
+    private var targetOffset = Video360Offset.zero
+    private var shownOffset = Video360Offset.zero
+    private var lastUpdateTime: TimeInterval?
+    /// Constante de temps du lissage : absorbe les à-coups à 15 Hz sans donner une impression de retard.
+    private let smoothingTime = 0.18
+    private var output: AVPlayerItemVideoOutput?
+    private var attachedItem: AVPlayerItem?
+    private var itemObservation: NSKeyValueObservation?
+    private var textureCache: CVMetalTextureCache?
+    /// Les dernières textures restent référencées : le GPU peut encore lire l'image précédente.
+    private var recentTextures: [CVMetalTexture] = []
+
+    init(material: SCNMaterial, dynamicNode: SCNNode) {
+        self.material = material
+        self.dynamicNode = dynamicNode
+        super.init()
+    }
+
+    func setPlayer(_ player: AVPlayer) {
+        // Le lecteur 360° change d'élément à chaque ouverture de vol.
+        itemObservation = player.observe(\.currentItem, options: [.initial, .new]) { [weak self] player, _ in
+            self?.attach(to: player.currentItem)
+        }
+    }
+
+    func setTarget(_ offset: Video360Offset) {
+        lock.lock()
+        targetOffset = offset
+        lock.unlock()
+    }
+
+    private func smoothDynamicOffset(at time: TimeInterval) {
+        lock.lock()
+        let target = targetOffset
+        lock.unlock()
+        let delta = lastUpdateTime.map { min(0.1, max(0, time - $0)) } ?? 0
+        lastUpdateTime = time
+        guard target != shownOffset else { return }
+        let factor = delta == 0 ? 1 : 1 - exp(-delta / smoothingTime)
+        shownOffset.pitch += (target.pitch - shownOffset.pitch) * factor
+        shownOffset.roll += (target.roll - shownOffset.roll) * factor
+        if abs(target.pitch - shownOffset.pitch) < 0.01, abs(target.roll - shownOffset.roll) < 0.01 {
+            shownOffset = target
+        }
+        dynamicNode.eulerAngles = SCNVector3(
+            CGFloat(shownOffset.pitch * .pi / 180),
+            0,
+            CGFloat(-shownOffset.roll * .pi / 180)
+        )
+    }
+
+    deinit {
+        attach(to: nil)
+    }
+
+    private func attach(to item: AVPlayerItem?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard item !== attachedItem else { return }
+        if let attachedItem, let output {
+            attachedItem.remove(output)
+        }
+        attachedItem = item
+        output = nil
+        guard let item else { return }
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ])
+        item.add(output)
+        self.output = output
+    }
+
+    func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
+        smoothDynamicOffset(at: time)
+        lock.lock()
+        let output = output
+        lock.unlock()
+        guard let output else { return }
+        let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
+        guard output.hasNewPixelBuffer(forItemTime: itemTime),
+              let buffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil),
+              let device = renderer.device else { return }
+
+        if textureCache == nil {
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
+        }
+        guard let textureCache else { return }
+        var cvTexture: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, textureCache, buffer, nil, .bgra8Unorm_srgb,
+            CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cvTexture
+        )
+        guard status == kCVReturnSuccess, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture) else { return }
+        recentTextures.append(cvTexture)
+        if recentTextures.count > 3 { recentTextures.removeFirst() }
+        material.diffuse.contents = texture
     }
 }
 

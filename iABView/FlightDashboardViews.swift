@@ -1077,28 +1077,28 @@ struct PlaybackControls: View {
             Button(action: onPreviousBookmark) {
                 Label("Previous", systemImage: "backward.end.fill")
             }
-            .labelStyle(.titleOnly)
+            .help("Favori précédent")
 
             Button(action: onNextBookmark) {
                 Label("Next", systemImage: "forward.end.fill")
             }
-            .labelStyle(.titleOnly)
+            .help("Favori suivant")
 
             Button(action: onAddBookmark) {
                 Label("Bookmark", systemImage: "bookmark.fill")
             }
-            .labelStyle(.titleOnly)
+            .help("Ajouter un favori")
             .keyboardShortcut("b", modifiers: .control)
-
-            Button(action: onLevelFlight) {
-                Label("Palier", systemImage: "arrow.right.to.line.compact")
-            }
-            .labelStyle(.titleOnly)
 
             Button(action: onTakeoff) {
                 Label("En ligne", systemImage: "airplane.departure")
             }
-            .labelStyle(.titleOnly)
+            .help("En ligne")
+
+            Button(action: onLevelFlight) {
+                Label("Palier", systemImage: "arrow.right.to.line.compact")
+            }
+            .help("Palier")
 
             Spacer()
 

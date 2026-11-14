@@ -177,12 +177,15 @@ struct FlightBookmark: Identifiable, Sendable {
     let name: String
     let frame: Int
     let displayTime: String
+    /// Numéro Aresti enregistré dans bookmark.csv (4e colonne) : l'association suit le fichier d'un appareil à l'autre.
+    let figureCode: String?
 
-    nonisolated init(id: UUID = UUID(), name: String, frame: Int, displayTime: String) {
+    nonisolated init(id: UUID = UUID(), name: String, frame: Int, displayTime: String, figureCode: String? = nil) {
         self.id = id
         self.name = name
         self.frame = frame
         self.displayTime = displayTime
+        self.figureCode = figureCode
     }
 }
 
@@ -510,7 +513,8 @@ enum FlightBundleLoader {
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
         return CSVParser.rows(in: text).dropFirst().compactMap { row in
             guard row.count >= 3, let frame = Int(row[2]) else { return nil }
-            return FlightBookmark(name: row[1], frame: frame, displayTime: row[0])
+            let code = row.count >= 4 ? row[3].trimmingCharacters(in: .whitespaces) : ""
+            return FlightBookmark(name: row[1], frame: frame, displayTime: row[0], figureCode: code.isEmpty ? nil : code)
         }
     }
 

@@ -10,6 +10,9 @@ enum AerobaticFigureLibrary {
         UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String] ?? [:]
     }()
 
+    /// Incrémenté à chaque modification des associations : invalide les caches de figures déduites des noms.
+    private(set) static var version = 0
+
     /// Texte sans accents, en minuscules, sans espaces superflus.
     static func normalized(_ text: String) -> String {
         text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
@@ -33,11 +36,13 @@ enum AerobaticFigureLibrary {
         let key = normalized(name)
         guard !key.isEmpty, AerobaticFigure(code: code) != nil else { return }
         cache[key] = code
+        version += 1
         UserDefaults.standard.set(cache, forKey: storageKey)
     }
 
     static func forget(name: String) {
         cache.removeValue(forKey: normalized(name))
+        version += 1
         UserDefaults.standard.set(cache, forKey: storageKey)
     }
 

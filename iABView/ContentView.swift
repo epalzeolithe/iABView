@@ -103,7 +103,7 @@ struct ContentView: View {
                 bundleName: model.bundleURL?.lastPathComponent,
                 recentBundles: model.recentBundles,
                 bookmarks: model.bookmarks,
-                currentBookmarkID: model.currentBookmarkID,
+                currentBookmarkID: { model.currentBookmarkID },
                 onOpen: openBundlePanel,
                 onSelectRecent: { recent in
                     model.openBundle(recent.url)
@@ -114,6 +114,7 @@ struct ContentView: View {
                 onReloadBookmarks: model.reloadBookmarks,
                 onRemoveBookmark: model.removeBookmark,
                 figureReport: model.figureReport,
+                onAssociationsChanged: model.saveBookmarksFigures,
                 onSelectBookmark: { bookmark in
                     model.goToBookmark(bookmark)
                     preferredCompactColumn = .detail
@@ -142,10 +143,21 @@ struct ContentView: View {
                 },
                 layout: layout
             )
+            // Layout 3 : pas de suivi dynamique de la vue 360°.
+            .onChange(of: layout, initial: true) { _, newLayout in
+                model.setVideo360DynamicAllowed(newLayout != .videoMain)
+                // Layout 3 : vue 360° activée par défaut si elle est disponible.
+                model.setVideo360EnabledByDefault(newLayout == .videoMain)
+            }
             #if os(iOS)
             .toolbar { mainToolbar }
             #endif
         }
+        #if os(iOS)
+        // Le volet se superpose au détail au lieu de le redimensionner : sinon chaque image de
+        // l'animation relance la mise en page des vidéos, de la 3D et des graphiques.
+        .navigationSplitViewStyle(.prominentDetail)
+        #endif
         #if os(macOS)
         .frame(minWidth: 1_100, minHeight: 720)
         .background(
@@ -175,6 +187,11 @@ struct ContentView: View {
                     if !model.samples.isEmpty { model.reloadBookmarks() }
                 }
                 .keyboardShortcut("r", modifiers: .control)
+                // Le bouton de la barre d'outils a disparu : M (couper le son) reste actif ici.
+                Button("Couper le son") {
+                    if !model.samples.isEmpty { model.toggleAudioMuted() }
+                }
+                .keyboardShortcut("m", modifiers: [])
             }
             .opacity(0)
             .allowsHitTesting(false)
@@ -292,6 +309,9 @@ struct ContentView: View {
                         Picker("Layout", selection: $layout) {
                             ForEach(WorkspaceLayout.allCases) { Text($0.title).tag($0) }
                         }
+                        // Inline : les layouts sont directement dans le menu, sans sous-menu « Layout ».
+                        .pickerStyle(.inline)
+                        .labelsHidden()
                     } label: {
                         Label(layout.title, systemImage: "rectangle.3.group")
                     }
@@ -302,12 +322,6 @@ struct ContentView: View {
             ToolbarSpacer(.fixed)
 
             ToolbarItemGroup {
-                Button {
-                    openBundlePanel()
-                } label: {
-                    Label("Ouvrir un vol", systemImage: "folder")
-                }
-
                 if !isRunningOnIPhone {
                     Button {
                         #if os(macOS)
@@ -483,39 +497,6 @@ struct ContentView: View {
                 .tint(recorder.isRecording ? .red : nil)
                 #endif
 
-                Button {
-                    model.toggleAudioMuted()
-                } label: {
-                    Label(
-                        model.isAudioMuted ? "Réactiver le son" : "Couper le son",
-                        systemImage: model.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
-                    )
-                }
-                .keyboardShortcut("m", modifiers: [])
-                .disabled(model.samples.isEmpty)
-
-                Menu {
-                    Button("Ajouter un bookmark") {
-                        isBookmarkDialogPresented = true
-                    }
-
-                    Button("Recharger bookmark.csv") {
-                        model.reloadBookmarks()
-                    }
-
-                    Button("Ouvrir bookmark.csv") {
-                        model.openBookmarksFile()
-                    }
-                } label: {
-                    Label("Favoris", systemImage: "bookmark")
-                }
-                .disabled(model.samples.isEmpty)
-
-                    Button {
-                        isKeyboardHelpPresented = true
-                    } label: {
-                        Label("Raccourcis clavier", systemImage: "keyboard")
-                    }
                 }
             }
     }
@@ -613,7 +594,9 @@ struct FlightSidebar: View {
     let bundleName: String?
     let recentBundles: [RecentBundle]
     let bookmarks: [FlightBookmark]
-    let currentBookmarkID: UUID?
+    /// Fermeture (et non valeur) : `currentBookmarkID` change pendant la lecture, et le lire dans le
+    /// `body` de `ContentView` réévaluait toute la vue ; ici seule `BookmarkRowHighlight` l'observe.
+    let currentBookmarkID: () -> UUID?
     let onOpen: () -> Void
     let onSelectRecent: (RecentBundle) -> Void
     let onShowFlight: () -> Void
@@ -621,6 +604,8 @@ struct FlightSidebar: View {
     let onReloadBookmarks: () -> Void
     let onRemoveBookmark: (FlightBookmark) -> Void
     let figureReport: () -> [FlightViewModel.FigureReportRow]
+    /// Appelé après un changement d'association : les codes sont réécrits dans bookmark.csv.
+    let onAssociationsChanged: () -> Void
     let onSelectBookmark: (FlightBookmark) -> Void
     @State private var isReportPresented = false
     @State private var figureTarget: FlightBookmark?
@@ -666,20 +651,26 @@ struct FlightSidebar: View {
             }
 
             Section("Favoris") {
-                Button(action: onOpenBookmarksFile) {
-                    Label("Éditer bookmark.csv", systemImage: "square.and.pencil")
+                HStack(spacing: 16) {
+                    Button(action: onOpenBookmarksFile) {
+                        Label("Éditer bookmark.csv", systemImage: "square.and.pencil")
+                    }
+                    .disabled(bundleName == nil)
+                    Button(action: onReloadBookmarks) {
+                        Label("Recharger bookmark.csv", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(bundleName == nil)
+                    Button {
+                        isReportPresented = true
+                    } label: {
+                        Label("Rapport des figures…", systemImage: "list.number")
+                    }
+                    .disabled(bookmarks.isEmpty)
                 }
-                .disabled(bundleName == nil)
-                Button(action: onReloadBookmarks) {
-                    Label("Recharger bookmark.csv", systemImage: "arrow.clockwise")
-                }
-                .disabled(bundleName == nil)
-                Button {
-                    isReportPresented = true
-                } label: {
-                    Label("Rapport des figures…", systemImage: "list.number")
-                }
-                .disabled(bookmarks.isEmpty)
+                .labelStyle(.iconOnly)
+                // Plusieurs boutons dans une même ligne de liste : le style plat évite que toute la ligne soit cliquable.
+                .buttonStyle(.borderless)
+                .frame(maxWidth: .infinity)
                 if bookmarks.isEmpty {
                     Text("Aucun favori")
                         .foregroundStyle(.secondary)
@@ -688,31 +679,11 @@ struct FlightSidebar: View {
                         Button {
                             onSelectBookmark(bookmark)
                         } label: {
-                            // Le code Aresti est placé près du symbole, sur la même ligne que l'heure.
-                            let figure = AerobaticFigure(bookmarkName: bookmark.name)
-                            HStack(alignment: .bottom, spacing: 6) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    // Libellé long : passe à la ligne plutôt que d'être tronqué.
-                                    Text(bookmark.name)
-                                        .lineLimit(nil)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Text(bookmark.displayTime)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if let code = figure?.catalogCode {
-                                    Text(code)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .id(associationsRevision)
-                                }
-                                if let figure {
-                                    AerobaticFigureSymbol(figure: figure, color: .primary)
-                                        .frame(width: 30, height: 30)
-                                        .id(associationsRevision)
-                                }
-                            }
+                            // `.equatable()` : tant que le favori et les associations ne changent pas, la ligne
+                            // n'est pas réévaluée (analyse du nom, recherche Aresti, symbole) quand le volet se
+                            // réaffiche pendant la lecture ou le défilement.
+                            BookmarkRow(bookmark: bookmark, associationsRevision: associationsRevision)
+                                .equatable()
                         }
                         .buttonStyle(.plain)
                         .contextMenu {
@@ -733,7 +704,7 @@ struct FlightSidebar: View {
                             }
                         }
                         .listRowBackground(
-                            bookmark.id == currentBookmarkID ? Color.accentColor.opacity(0.3) : nil
+                            BookmarkRowHighlight(bookmarkID: bookmark.id, currentBookmarkID: currentBookmarkID)
                         )
                     }
                 }
@@ -746,9 +717,13 @@ struct FlightSidebar: View {
             AerobaticAssociationSheet(name: bookmark.name) {
                 figureTarget = nil
                 associationsRevision += 1
+                onAssociationsChanged()
             }
         }
-        .sheet(isPresented: $isAssociationsManagerPresented, onDismiss: { associationsRevision += 1 }) {
+        .sheet(isPresented: $isAssociationsManagerPresented, onDismiss: {
+            associationsRevision += 1
+            onAssociationsChanged()
+        }) {
             AerobaticAssociationsManager { isAssociationsManagerPresented = false }
         }
         .navigationTitle("ABView")
@@ -766,10 +741,86 @@ struct FlightSidebar: View {
     }
 }
 
-/// Dispositions de l'espace de travail : 1 = standard, 2 = chase cam plein cadre avec incrustations.
+/// Contenu d'une ligne de favori. Le libellé occupe toute la largeur du volet ; l'heure, le code Aresti
+/// et le symbole sont sur la ligne du dessous.
+private struct BookmarkRow: View, Equatable {
+    let bookmark: FlightBookmark
+    /// Incrémenté après chaque changement d'association pour réévaluer le symbole.
+    let associationsRevision: Int
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.bookmark.id == rhs.bookmark.id
+            && lhs.bookmark.name == rhs.bookmark.name
+            && lhs.bookmark.displayTime == rhs.bookmark.displayTime
+            && lhs.associationsRevision == rhs.associationsRevision
+    }
+
+    /// Figure déduite du nom, mémorisée : l'analyse (associations, expression régulière, alias) n'est refaite
+    /// ni quand une ligne réapparaît au défilement ni à chaque réévaluation, seulement si les associations changent.
+    private static var figureCache: [String: AerobaticFigure?] = [:]
+    private static var figureCacheVersion = -1
+
+    private static func figure(for name: String) -> AerobaticFigure? {
+        if figureCacheVersion != AerobaticFigureLibrary.version {
+            figureCache.removeAll()
+            figureCacheVersion = AerobaticFigureLibrary.version
+        }
+        if let cached = figureCache[name] { return cached }
+        let figure = AerobaticFigure(bookmarkName: name)
+        figureCache[name] = .some(figure)
+        return figure
+    }
+
+    var body: some View {
+        let figure = Self.figure(for: bookmark.name)
+        VStack(alignment: .leading, spacing: 2) {
+            // Libellé long : passe à la ligne plutôt que d'être tronqué.
+            Text(bookmark.name)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .bottom, spacing: 6) {
+                Text(bookmark.displayTime)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let code = figure?.catalogCode {
+                    Text(code)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                if let figure {
+                    AerobaticFigureSymbol(figure: figure, color: .primary)
+                        .frame(width: 30, height: 30)
+                        // Rasterisé une fois : le défilement ne redessine pas le tracé à chaque image.
+                        .drawingGroup()
+                }
+            }
+        }
+    }
+}
+
+/// Fond d'une ligne de favori : seule vue à observer le favori courant, pour que la liste
+/// (symboles Aresti compris) ne soit pas reconstruite à chaque changement de favori.
+private struct BookmarkRowHighlight: View {
+    let bookmarkID: UUID
+    let currentBookmarkID: () -> UUID?
+
+    var body: some View {
+        if bookmarkID == currentBookmarkID() {
+            Color.accentColor.opacity(0.3)
+        } else {
+            Color.clear
+        }
+    }
+}
+
+/// Dispositions de l'espace de travail : 1 = standard, 2 = chase cam plein cadre avec incrustations,
+/// 3 = vidéo de droite (360° ou non) plein cadre, chase cam en incrustation à sa place.
 enum WorkspaceLayout: String, CaseIterable, Identifiable {
     case standard
     case chaseCam
+    case videoMain
 
     var id: String { rawValue }
 
@@ -777,6 +828,7 @@ enum WorkspaceLayout: String, CaseIterable, Identifiable {
         switch self {
         case .standard: "Layout 1 — Standard"
         case .chaseCam: "Layout 2 — Chase cam"
+        case .videoMain: "Layout 3 — Vidéo plein cadre"
         }
     }
 }
@@ -903,7 +955,11 @@ struct FlightWorkspace: View {
                     .frame(maxHeight: .infinity)
                     .layoutPriority(1)
             case .chaseCam:
-                chaseCamLayout
+                chaseCamLayout(videoIsMain: false)
+                    .frame(maxHeight: .infinity)
+                    .layoutPriority(1)
+            case .videoMain:
+                chaseCamLayout(videoIsMain: true)
                     .frame(maxHeight: .infinity)
                     .layoutPriority(1)
             }
@@ -948,16 +1004,24 @@ struct FlightWorkspace: View {
     }
 
     /// Layout 2 : chase cam plein cadre, vidéos en haut, trajectoire et carte en bas, un horizon sur chaque côté.
-    private var chaseCamLayout: some View {
+    /// Layout 3 (`videoIsMain`) : la vidéo de droite prend le plein cadre et la chase cam l'incrustation du haut à droite.
+    private func chaseCamLayout(videoIsMain: Bool) -> some View {
         GeometryReader { proxy in
             let insetWidth = max(160, proxy.size.width * 0.26)
             let insetHeight = max(120, proxy.size.height * 0.30)
             // Les vidéos sont plus grandes que la trajectoire et la carte.
-            let videoWidth = max(200, proxy.size.width * 0.33)
-            let videoHeight = max(150, proxy.size.height * 0.38)
+            // Layout 3 : les incrustations du haut ont la même taille que celles du bas.
+            let videoWidth = videoIsMain ? insetWidth : max(200, proxy.size.width * 0.33)
+            let videoHeight = videoIsMain ? insetHeight : max(150, proxy.size.height * 0.38)
             let horizonSize = max(60, min(proxy.size.height * 0.22, 170))
             ZStack {
-                ChaseCamPane(model: model, onOpen: onOpenChaseCam3D, menuTrailingInset: videoWidth + 6)
+                if videoIsMain {
+                    ObservationScope { backVideoPane(isCompact: false, directionPadInset: 50) }
+                        .clipped()
+                } else {
+                    ChaseCamPane(model: model, onOpen: onOpenChaseCam3D, menuTrailingInset: videoWidth + 6)
+                        .overlay { ObservationScope { loadFactorFrame(cornerRadius: 0) } }
+                }
 
                 ObservationScope { frontVideoPane(isCompact: true) }
                     .frame(width: videoWidth, height: videoHeight)
@@ -965,53 +1029,76 @@ struct FlightWorkspace: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(6)
 
-                ObservationScope { backVideoPane(isCompact: true) }
-                    .frame(width: videoWidth, height: videoHeight)
+                if videoIsMain {
+                    // Layout 3 : ni trajectoire ni carte, la chase cam occupe le coin bas gauche.
+                    ChaseCamPane(model: model, onOpen: onOpenChaseCam3D)
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                        .frame(width: insetWidth, height: insetHeight)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        .padding(6)
+                } else {
+                    ObservationScope { backVideoPane(isCompact: true) }
+                        .frame(width: videoWidth, height: videoHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(6)
+
+                    flightPathPane
+                        .frame(width: insetWidth, height: insetHeight)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        .padding(6)
+
+                    ObservationScope {
+                        FlightMapView(
+                            coordinates: model.routeCoordinates,
+                            sample: model.slowSample,
+                            metar: model.slowMETAR,
+                            routeProgress: model.slowRouteProgress,
+                            showsMETAR: false
+                        )
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 7))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .padding(6)
-
-                flightPathPane
                     .frame(width: insetWidth, height: insetHeight)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                     .padding(6)
-
-                ObservationScope {
-                    FlightMapView(
-                        coordinates: model.routeCoordinates,
-                        sample: model.slowSample,
-                        metar: model.slowMETAR,
-                        routeProgress: model.slowRouteProgress,
-                        showsMETAR: false
-                    )
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-                .frame(width: insetWidth, height: insetHeight)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .padding(6)
 
                 // Favoris / titres en haut au centre, schéma Aresti en bas au centre.
-                ObservationScope {
-                    BookmarkBanner(
-                        previousBookmark: model.previousBookmarkName,
-                        upcomingBookmark: model.upcomingBookmarkName
-                    )
+                // Layout 3 : la vidéo plein cadre affiche déjà ses propres favoris.
+                if !videoIsMain {
+                    ObservationScope {
+                        BookmarkBanner(
+                            previousBookmark: model.previousBookmarkName,
+                            upcomingBookmark: model.upcomingBookmarkName
+                        )
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(6)
+                    .allowsHitTesting(false)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .padding(6)
-                .allowsHitTesting(false)
 
-                ObservationScope { arestiBadge(alignment: .bottom) }
+                ObservationScope { arestiBadge(alignment: .bottom, bottomInset: 44) }
 
-                ObservationScope { horizon(.wings, size: horizonSize) }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .padding(6)
+                // Pastilles GS (km/h) et altitude (ft), sans libellé, en bas au centre.
+                ObservationScope { speedAltitudePills }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .padding(.horizontal, 6)
+                    // Au-dessus du cadre de charge (7 pt) pour ne pas le toucher.
+                    .padding(.bottom, 16)
                     .allowsHitTesting(false)
 
-                ObservationScope { horizon(.triangle, size: horizonSize) }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .padding(6)
-                    .allowsHitTesting(false)
+                // Layout 3 : pas d'horizons artificiels.
+                if !videoIsMain {
+                    ObservationScope { horizon(.wings, size: horizonSize) }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .padding(6)
+                        .allowsHitTesting(false)
+
+                    ObservationScope { horizon(.triangle, size: horizonSize) }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                        .padding(6)
+                        .allowsHitTesting(false)
+                }
             }
         }
     }
@@ -1090,8 +1177,45 @@ struct FlightWorkspace: View {
             #endif
     }
 
+    /// Cadre coloré selon le facteur de charge, même code couleur que la jauge de la trajectoire 3D.
     @ViewBuilder
-    private func arestiBadge(alignment: Alignment) -> some View {
+    private func loadFactorFrame(cornerRadius: CGFloat) -> some View {
+        // Pas de cadre en vol « normal » (entre 0,8 et 1,2 G).
+        if !(0.8...1.2).contains(model.currentSignedLoadFactor) {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .strokeBorder(
+                    LoadFactorColorScale.color(for: model.currentSignedLoadFactor),
+                    lineWidth: 7
+                )
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var speedAltitudePills: some View {
+        let sample = model.currentSample
+        return HStack(spacing: 8) {
+            pill(String(format: "%.0f km/h", sample?.speed ?? 0), color: .green)
+            pill(String(format: "%.0f ft", sample?.altitude ?? 0), color: .blue)
+            // Même code couleur que le cadre de la vidéo et la jauge de la trajectoire 3D.
+            pill(
+                String(format: "%.1f G", model.currentSignedLoadFactor),
+                color: LoadFactorColorScale.color(for: model.currentSignedLoadFactor)
+            )
+        }
+    }
+
+    private func pill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.callout.monospacedDigit().bold())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(color.opacity(0.75), in: Capsule())
+    }
+
+    /// `bottomInset` : espace réservé en bas (p. ex. pour les pastilles vitesse / altitude).
+    @ViewBuilder
+    private func arestiBadge(alignment: Alignment, bottomInset: CGFloat = 0) -> some View {
         if let name = model.recentBookmarkName,
            let figure = AerobaticFigure(bookmarkName: name) {
             AerobaticFigureSymbol(figure: figure)
@@ -1107,6 +1231,7 @@ struct FlightWorkspace: View {
                 .frame(width: arestiSize.side, height: arestiSize.side)
                 .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
                 .padding(8)
+                .padding(.bottom, bottomInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
                 .allowsHitTesting(false)
         }
@@ -1114,7 +1239,8 @@ struct FlightWorkspace: View {
 
     private var backVideoPane: some View { backVideoPane(isCompact: false) }
 
-    private func backVideoPane(isCompact: Bool) -> some View {
+    /// `directionPadInset` : remonte la croix des flèches 360° (layout 3 : évite les pastilles vitesse / altitude).
+    private func backVideoPane(isCompact: Bool, directionPadInset: CGFloat = 0) -> some View {
             ZStack(alignment: .topTrailing) {
                 VideoPane(
                     title: model.isVideo360Enabled ? "Vidéo 360°" : "Caméra arrière",
@@ -1135,21 +1261,14 @@ struct FlightWorkspace: View {
                 .id(model.isVideo360Enabled)
                 // Cadre coloré selon le facteur de charge, même code couleur que la jauge de la trajectoire 3D.
                 .overlay {
-                    // Pas de cadre en vol « normal » (entre 0,8 et 1,2 G).
-                    if !(0.8...1.2).contains(model.currentSignedLoadFactor) {
-                        RoundedRectangle(cornerRadius: 3)
-                            .strokeBorder(
-                                LoadFactorColorScale.color(for: model.currentSignedLoadFactor),
-                                lineWidth: 7
-                            )
-                            .allowsHitTesting(false)
-                    }
+                    // Layout 2 (`isCompact`) : le cadre est sur la chase cam, pas sur cette incrustation.
+                    if !isCompact { loadFactorFrame(cornerRadius: 3) }
                 }
                 // Presets ponctuels, pas des états : la vue pivote vers la direction choisie.
                 // Visibles uniquement en mode 360.
                 if model.isVideo360Enabled {
                     Video360DirectionPad(showsDirections: !isCompact) { model.applyVideo360Preset($0, onBackPane: true) }
-                        .padding(.bottom, 10)
+                        .padding(.bottom, 10 + directionPadInset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 }
             }
@@ -1353,7 +1472,7 @@ private struct Video360Toggles: View {
                     set: { model.setVideo360DynamicEnabled($0) }
                 )
             )
-            .disabled(!model.isVideo360Enabled)
+            .disabled(!model.isVideo360Enabled || !model.isVideo360DynamicAllowed)
             .help("Suivi 360° dynamique : les accélérations font varier le tangage et l’inclinaison du regard")
         }
         .padding(.horizontal, 6)

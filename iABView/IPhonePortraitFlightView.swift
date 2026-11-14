@@ -49,7 +49,7 @@ struct IPhonePortraitFlightView: View {
         let isFront = selection == .front
         VideoPane(
             title: isFront ? "Caméra avant" : "Caméra arrière",
-            player: isFront ? model.displayedFrontPlayer : model.displayedBackPlayer,
+            player: model.isVideo360Enabled ? model.player360 : (isFront ? model.displayedFrontPlayer : model.displayedBackPlayer),
             timestamp: model.currentSample?.timestamp,
             elapsedTime: model.currentTime,
             previousBookmark: model.previousBookmarkName,
@@ -59,8 +59,13 @@ struct IPhonePortraitFlightView: View {
             timestampAlignment: .bottomTrailing,
             mountingPitch: model.mountingPitch,
             isCameraInverted: model.isCameraInverted,
-            overlayStyle: .headingOnly
+            overlayStyle: .headingOnly,
+            isVideo360: model.isVideo360Enabled,
+            video360InitialYaw: isFront ? 0 : 180,
+            video360Offset: model.video360DynamicOffset,
+            video360YawPreset: isFront ? model.video360FrontPreset : model.video360BackPreset
         )
+        .id(model.isVideo360Enabled)
         .contentShape(Rectangle())
         .onTapGesture {
             onOpenFullScreen(selection)
@@ -253,7 +258,7 @@ struct IPhoneLandscapeFlightView: View {
 
         return VideoPane(
             title: isFront ? "Caméra avant" : "Caméra arrière",
-            player: isFront ? model.displayedFrontPlayer : model.displayedBackPlayer,
+            player: model.isVideo360Enabled ? model.player360 : (isFront ? model.displayedFrontPlayer : model.displayedBackPlayer),
             timestamp: nil,
             elapsedTime: model.currentTime,
             previousBookmark: model.previousBookmarkName,
@@ -263,8 +268,13 @@ struct IPhoneLandscapeFlightView: View {
             timestampAlignment: .bottomTrailing,
             mountingPitch: model.mountingPitch,
             isCameraInverted: model.isCameraInverted,
-            overlayStyle: .headingOnly
+            overlayStyle: .headingOnly,
+            isVideo360: model.isVideo360Enabled,
+            video360InitialYaw: isFront ? 0 : 180,
+            video360Offset: model.video360DynamicOffset,
+            video360YawPreset: isFront ? model.video360FrontPreset : model.video360BackPreset
         )
+        .id(model.isVideo360Enabled)
         .contentShape(Rectangle())
         .onTapGesture {
             onOpenFullScreen(selection)
