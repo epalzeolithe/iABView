@@ -53,7 +53,7 @@ final class DetachedWindowManager {
         show(
             id: "chase-cam-3d",
             title: "ABView — Cam 3D",
-            size: NSSize(width: 1_100, height: 750),
+            size: NSSize(width: 1_500, height: 950),
             onClose: { model.setChaseCam3DWindowOpen(false) }
         ) {
             ChaseCam3DView(model: model)
@@ -178,7 +178,6 @@ struct DetachedAircraftView: View {
             mountingPitch: model.mountingPitch,
             isInverted: model.isCameraInverted,
             showsAxes: model.shows3DAxes,
-            showsVerticalGrid: model.showsVerticalGrid,
             showsTrajectoryTrail: model.showsTrajectoryTrail,
             usesAbsoluteHeading: model.usesAbsoluteHeading,
             accelerationX: sample?.accelerationX ?? 0,

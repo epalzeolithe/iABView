@@ -17,6 +17,18 @@ struct SecondaryGPS: Sendable {
     }
 }
 
+/// Attitude et accélérations issues du .fgpx de RaceBoxStudio (colonnes `fgpx_*`), dans le même repère que
+/// `x4_quat_*` / `x4_acc_*` avec un calage nul.
+struct FGPXAttitude: Sendable {
+    let quaternionW: Double
+    let quaternionX: Double
+    let quaternionY: Double
+    let quaternionZ: Double
+    let accelerationX: Double
+    let accelerationY: Double
+    let accelerationZ: Double
+}
+
 struct FlightSample: Identifiable, Sendable {
     let id: Int
     let timestamp: Date
@@ -39,6 +51,10 @@ struct FlightSample: Identifiable, Sendable {
     let quaternionZ: Double
     /// Présent seulement si l'ABV contient des colonnes `gps2_*`.
     var gps2: SecondaryGPS? = nil
+    /// Troisième jeu GPS (colonnes `gps3_*`), p. ex. le .fgpx de RaceBoxStudio.
+    var gps3: SecondaryGPS? = nil
+    /// Attitude et accélérations du .fgpx (colonnes `fgpx_*`), nil si l'ABV n'en contient pas à cet instant.
+    var fgpxAttitude: FGPXAttitude? = nil
     /// Satellites du GPS principal (colonne `gps_sats`), si l'ABV la contient.
     var satellites: Int? = nil
     /// HDOP du GPS principal (colonne `gps_hdop`), si l'ABV la contient.
@@ -326,6 +342,8 @@ enum FlightBundleLoader {
         var previousElapsed = -Double.infinity
         var isChronological = true
         var hasGPS2 = false
+        var hasGPS3 = false
+        var hasFGPXAttitude = false
         var hasSatellites = false
         var hasHDOP = false
         var offset = 0
@@ -356,6 +374,8 @@ enum FlightBundleLoader {
                     uniqueKeysWithValues: headers.enumerated().map { ($1, $0) }
                 )
                 hasGPS2 = columns["gps2_lat"] != nil && columns["gps2_lon"] != nil
+                hasGPS3 = columns["gps3_lat"] != nil && columns["gps3_lon"] != nil
+                hasFGPXAttitude = columns["fgpx_quat_w"] != nil && columns["fgpx_acc_y"] != nil
                 hasSatellites = columns["gps_sats"] != nil
                 hasHDOP = columns["gps_hdop"] != nil
                 return
@@ -427,6 +447,24 @@ enum FlightBundleLoader {
                     heading: number("gps2_heading"),
                     verticalSpeed: number("gps2_fpm"),
                     indicatedAirspeed: number("gps2_ias")
+                ) : nil,
+                gps3: hasGPS3 ? SecondaryGPS(
+                    latitude: number("gps3_lat"),
+                    longitude: number("gps3_lon"),
+                    altitude: number("gps3_alt"),
+                    speed: number("gps3_speed"),
+                    heading: number("gps3_heading"),
+                    verticalSpeed: number("gps3_fpm"),
+                    indicatedAirspeed: number("gps3_ias")
+                ) : nil,
+                fgpxAttitude: hasFGPXAttitude && !value("fgpx_quat_w").isEmpty ? FGPXAttitude(
+                    quaternionW: number("fgpx_quat_w"),
+                    quaternionX: number("fgpx_quat_x"),
+                    quaternionY: number("fgpx_quat_y"),
+                    quaternionZ: number("fgpx_quat_z"),
+                    accelerationX: number("fgpx_acc_x"),
+                    accelerationY: number("fgpx_acc_y"),
+                    accelerationZ: number("fgpx_acc_z")
                 ) : nil,
                 satellites: hasSatellites ? Int(value("gps_sats")) : nil,
                 hdop: hasHDOP ? Double(value("gps_hdop")) : nil
@@ -619,5 +657,100 @@ enum CSVParser {
             rows.append(row)
         }
         return rows
+    }
+}
+
+/// Décalage GPS par comparaison des deux IMU : l'IMU de la caméra (`x4_*`, Gyroflow) et celle du RaceBox
+/// (`fgpx_*`). On corrèle la vitesse de rotation (angle entre deux quaternions à 0,1 s d'écart), indépendante
+/// du repère et du calage. Les accélérations ne sont pas utilisées : celles de la caméra ne sont pas
+/// corrélées à celles du RaceBox (mesuré sur un vol réel : |r| < 0,07 à tous les décalages).
+/// Recherche grossière dans ±60 s, puis affinage au pas de 0,02 s et interpolation parabolique du pic.
+/// Le RaceBox à l'instant t + décalage doit ressembler à la caméra à l'instant t.
+enum IMUOffsetEstimator {
+    /// `times` : instants des échantillons (s, croissants) ; `camera` / `raceBox` : attitude normalisée de chaque
+    /// échantillon, nil quand elle est absente. Retourne le décalage (s) et sa corrélation de Pearson.
+    nonisolated static func estimate(
+        times: [Double], camera: [simd_quatd?], raceBox: [simd_quatd?]
+    ) -> (offset: Double, correlation: Double)? {
+        guard let first = times.first, let last = times.last,
+              camera.count == times.count, raceBox.count == times.count else { return nil }
+        let step = 0.02
+        let count = Int((last - first) / step) + 1
+        guard count > 1_500 else { return nil }
+
+        // Rééchantillonnage à 50 Hz (échantillon le plus proche) ; rien là où une des deux attitudes manque.
+        var hasValue = [Bool](repeating: false, count: count)
+        var camQuat = [simd_quatd](repeating: simd_quatd(ix: 0, iy: 0, iz: 0, r: 1), count: count)
+        var rbQuat = camQuat
+        var index = 0
+        for k in 0..<count {
+            let time = first + Double(k) * step
+            while index < times.count - 1, abs(times[index + 1] - time) <= abs(times[index] - time) { index += 1 }
+            guard let cq = camera[index], let rq = raceBox[index] else { continue }
+            camQuat[k] = cq
+            rbQuat[k] = rq
+            hasValue[k] = true
+        }
+        // Vitesse de rotation sur 0,1 s (rad) : angle de la rotation relative entre k et k + 5.
+        let window = 5
+        func rotationRate(_ q: [simd_quatd]) -> [Double] {
+            var result = [Double](repeating: .nan, count: count)
+            for k in 0..<(count - window) where hasValue[k] && hasValue[k + window] {
+                result[k] = 2 * acos(min(1, abs(simd_dot(q[k], q[k + window]))))
+            }
+            return result
+        }
+        let camRate = rotationRate(camQuat)
+        let rbRate = rotationRate(rbQuat)
+
+        /// Corrélation de Pearson de camRate[k] et rbRate[k + lag] ; nil si trop peu de points.
+        func correlation(lag: Int, stride: Int) -> Double? {
+            var n = 0.0, sumA = 0.0, sumB = 0.0, sumAA = 0.0, sumBB = 0.0, sumAB = 0.0
+            var k = max(0, -lag)
+            let end = min(count, count - lag)
+            while k < end {
+                let x = camRate[k], y = rbRate[k + lag]
+                if !x.isNaN, !y.isNaN {
+                    n += 1; sumA += x; sumB += y; sumAA += x * x; sumBB += y * y; sumAB += x * y
+                }
+                k += stride
+            }
+            guard n > 200 else { return nil }
+            let varianceA = sumAA - sumA * sumA / n
+            let varianceB = sumBB - sumB * sumB / n
+            guard varianceA > 1e-9, varianceB > 1e-9 else { return nil }
+            return (sumAB - sumA * sumB / n) / (varianceA * varianceB).squareRoot()
+        }
+
+        // 1. Grossier : pas de 0,08 s sur ±60 s, un point sur quatre.
+        let coarseStride = 4
+        let maxLag = Int(60 / step)
+        var bestLag: Int?
+        var bestValue = -Double.infinity
+        for lag in stride(from: -maxLag, through: maxLag, by: coarseStride) {
+            guard let value = correlation(lag: lag, stride: coarseStride), value > bestValue else { continue }
+            bestValue = value
+            bestLag = lag
+        }
+        guard let coarse = bestLag else { return nil }
+
+        // 2. Fin : pas de 0,02 s autour du pic grossier, tous les points.
+        var fineLag = coarse
+        var fineValue = -Double.infinity
+        var values: [Int: Double] = [:]
+        for lag in (coarse - coarseStride - 1)...(coarse + coarseStride + 1) where abs(lag) <= maxLag {
+            guard let value = correlation(lag: lag, stride: 1) else { continue }
+            values[lag] = value
+            if value > fineValue { fineValue = value; fineLag = lag }
+        }
+        guard fineValue.isFinite else { return nil }
+
+        // 3. Interpolation parabolique du pic (précision inférieure au pas).
+        var refined = Double(fineLag)
+        if let before = values[fineLag - 1], let after = values[fineLag + 1] {
+            let denominator = before - 2 * fineValue + after
+            if denominator < -1e-12 { refined += max(-0.5, min(0.5, 0.5 * (before - after) / denominator)) }
+        }
+        return (refined * step, fineValue)
     }
 }

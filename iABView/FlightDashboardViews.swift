@@ -51,6 +51,7 @@ struct VideoPane: View {
     /// Incrustation de petite taille (layout 2) : les données de vol sont réduites pour tenir dans le cadre.
     var isCompact = false
     @State private var video360FieldOfView = Video360View.Coordinator.defaultFieldOfView
+    @AppStorage(Video360Projection.storageKey) private var video360Projection = Video360Projection.fisheye
 
     var body: some View {
         ZStack {
@@ -60,6 +61,7 @@ struct VideoPane: View {
                     initialYaw: video360InitialYaw,
                     dynamicOffset: video360Offset,
                     yawPreset: video360YawPreset,
+                    projection: video360Projection,
                     onFieldOfViewChange: { video360FieldOfView = $0 }
                 )
                 .background(.black)

@@ -32,7 +32,6 @@ struct Aircraft3DView: PlatformViewRepresentable {
     let mountingPitch: Double
     let isInverted: Bool
     let showsAxes: Bool
-    let showsVerticalGrid: Bool
     let showsTrajectoryTrail: Bool
     /// Oriente l'avion sur son cap absolu (`heading` GPS) par une rotation autour de la verticale.
     let usesAbsoluteHeading: Bool
@@ -120,7 +119,6 @@ struct Aircraft3DView: PlatformViewRepresentable {
         )
         context.coordinator.loadModelIfNeeded(from: modelURL)
         context.coordinator.axes.isHidden = !showsAxes
-        context.coordinator.verticalGrid.isHidden = !showsVerticalGrid
         context.coordinator.northVector.isHidden = !usesAbsoluteHeading
         context.coordinator.setGeographicAxes(usesAbsoluteHeading)
         context.coordinator.trajectoryTrail.isHidden = !showsTrajectoryTrail
@@ -145,7 +143,6 @@ struct Aircraft3DView: PlatformViewRepresentable {
         let aircraft = SCNNode()
         private let modelRoot = SCNNode()
         let axes = SCNNode()
-        let verticalGrid = SCNNode()
         /// Vecteur du nord (-Z de la scène), visible uniquement en mode cap absolu.
         let northVector = SCNNode()
         /// Axe Z (ligne + libellé) : masqué quand le nord est affiché, car il lui est colinéaire.
@@ -824,10 +821,8 @@ struct Aircraft3DView: PlatformViewRepresentable {
             configureAxes()
             // Repère centré sur le pivot de l'avion, comme la cible de la caméra.
             axes.simdPosition = SIMD3<Float>(0, 0.8, 0)
-            configureVerticalGrid()
             configureNorthVector()
             scene.rootNode.addChildNode(axes)
-            scene.rootNode.addChildNode(verticalGrid)
             scene.rootNode.addChildNode(northVector)
             scene.rootNode.addChildNode(trajectoryTrail)
             scene.rootNode.addChildNode(leftWingtipTrail)
@@ -1059,24 +1054,6 @@ struct Aircraft3DView: PlatformViewRepresentable {
             node.scale = SCNVector3(0.035, 0.035, 0.035)
             node.constraints = [SCNBillboardConstraint()]
             return node
-        }
-
-        private func configureVerticalGrid() {
-            for value in stride(from: -10, through: 10, by: 1) {
-                verticalGrid.addChildNode(
-                    line(
-                        from: SCNVector3(Float(value), -10, 4),
-                        to: SCNVector3(Float(value), 10, 4)
-                    )
-                )
-                verticalGrid.addChildNode(
-                    line(
-                        from: SCNVector3(-10, Float(value), 4),
-                        to: SCNVector3(10, Float(value), 4)
-                    )
-                )
-            }
-            verticalGrid.isHidden = true
         }
 
         private func coloredLine(

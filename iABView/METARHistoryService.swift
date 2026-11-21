@@ -186,18 +186,19 @@ enum METARHistoryService {
             rows[0] = header
         }
 
-        // Second jeu GPS (optionnel) : même calcul à partir de gps2_speed / gps2_heading.
-        var secondary: (speed: Int, heading: Int, ias: Int)?
-        if let speed2 = columns["gps2_speed"], let heading2 = columns["gps2_heading"] {
-            let ias2: Int
-            if let existing = columns["gps2_ias"] {
-                ias2 = existing
+        // Jeux GPS supplémentaires (optionnels, GPS2 et GPS3) : même calcul à partir de gpsN_speed / gpsN_heading.
+        var secondary: [(speed: Int, heading: Int, ias: Int)] = []
+        for prefix in ["gps2", "gps3"] {
+            guard let speedN = columns["\(prefix)_speed"], let headingN = columns["\(prefix)_heading"] else { continue }
+            let iasN: Int
+            if let existing = columns["\(prefix)_ias"] {
+                iasN = existing
             } else {
-                ias2 = header.count
-                header.append("gps2_ias")
+                iasN = header.count
+                header.append("\(prefix)_ias")
                 rows[0] = header
             }
-            secondary = (speed2, heading2, ias2)
+            secondary.append((speedN, headingN, iasN))
         }
 
         let timestampFormatters = [
@@ -236,7 +237,7 @@ enum METARHistoryService {
 
         for index in rows.indices.dropFirst() {
             var row = rows[index]
-            while row.count <= max(iasIndex, secondary?.ias ?? 0) {
+            while row.count <= max(iasIndex, secondary.map(\.ias).max() ?? 0) {
                 row.append("")
             }
             guard row.indices.contains(timestampIndex),
@@ -250,9 +251,10 @@ enum METARHistoryService {
             }
 
             row[iasIndex] = String(airspeed(groundSpeed: groundSpeed, heading: heading, at: timestamp))
-            if let secondary, row.indices.contains(secondary.speed), row.indices.contains(secondary.heading),
-               let groundSpeed2 = Double(row[secondary.speed]), let heading2 = Double(row[secondary.heading]) {
-                row[secondary.ias] = String(airspeed(groundSpeed: groundSpeed2, heading: heading2, at: timestamp))
+            for extra in secondary {
+                guard row.indices.contains(extra.speed), row.indices.contains(extra.heading),
+                      let groundSpeed2 = Double(row[extra.speed]), let heading2 = Double(row[extra.heading]) else { continue }
+                row[extra.ias] = String(airspeed(groundSpeed: groundSpeed2, heading: heading2, at: timestamp))
             }
             rows[index] = row
         }

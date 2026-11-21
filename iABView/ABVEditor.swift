@@ -450,7 +450,8 @@ enum ABVEditorPipeline {
         try cropTelemetry(from: source, to: partial, segments: segments, frameRate: frameRate)
 
         // Tout le reste (METAR, calages, etc.) est repris tel quel.
-        let handled = Set(videoNames + ["merged_data.csv", "bookmark.csv"])
+        // Les .insv ne sont pas repris : ils ne suivraient plus la vidéo découpée.
+        let handled = Set(videoNames + ["merged_data.csv", "bookmark.csv", ABVIncludeInsv.folderName])
         for name in (try? fileManager.contentsOfDirectory(atPath: source.path)) ?? [] where !handled.contains(name) {
             try? fileManager.copyItem(at: source.appendingPathComponent(name), to: partial.appendingPathComponent(name))
         }

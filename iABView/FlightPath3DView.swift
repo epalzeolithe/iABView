@@ -17,6 +17,8 @@ struct FlightPath3DView: View {
     /// Incrustation (layout 2 sur iPad) : mêmes informations, affichées en plus petit
     /// pour laisser la trajectoire lisible.
     var isCompact = false
+    /// Facteur de zoom initial (> 1 : caméra plus proche de l'avion).
+    var initialZoom: CGFloat = 1
     private var overlayScale: CGFloat { isCompact ? 0.6 : 1 }
     @Environment(\.colorScheme) private var colorScheme
     @State private var cachedLoadSamples: [FlightSample] = []
@@ -79,6 +81,7 @@ struct FlightPath3DView: View {
         FlightPathScene(
             model: model,
             cameraZoomCommand: 0,
+            initialZoom: initialZoom,
             colorScheme: colorScheme
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -125,15 +128,17 @@ struct FlightPath3DView: View {
                     )
                     .offset(y: 8)
                 } else {
-                    HStack(alignment: .bottom, spacing: 1) {
+                    // Espacement négatif : rapproche la jauge de vitesse du bloc altitude / vitesse verticale.
+                    HStack(alignment: .bottom, spacing: -10) {
                         Spacer()
-                        FlightPathAltitudeScale(
-                            altitude: model.currentSample?.altitude ?? 0,
-                            maximumAltitude: model.maximumAltitude
-                        )
                         FlightPathSpeedScale(
                             speed: model.currentSample?.speed ?? 0,
                             maximumSpeed: model.maximumSpeed
+                        )
+                        FlightPathAltitudeVerticalSpeedScale(
+                            altitude: model.currentSample?.altitude ?? 0,
+                            maximumAltitude: model.maximumAltitude,
+                            verticalSpeed: model.currentSample?.verticalSpeed ?? 0
                         )
                     }
                 }
@@ -164,6 +169,7 @@ private final class ScrollZoomSCNView: SCNView {
 private struct FlightPathScene: PlatformViewRepresentable {
     let model: FlightViewModel
     let cameraZoomCommand: Int
+    let initialZoom: CGFloat
     let colorScheme: ColorScheme
 
     private var platformBackgroundColor: PlatformColor {
@@ -171,7 +177,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(initialZoom: initialZoom)
     }
 
     #if os(macOS)
@@ -216,6 +222,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
             currentIndex: model.currentIndex,
             bundleURL: model.bundleURL,
             showsSecondaryGPS: model.showsBothGPSTrajectories,
+            onlySecondaryGPS: model.showsOnlySecondaryGPSTrajectory,
             activeIsPrimary: model.activeGPSSource == .primary,
             view: view
         )
@@ -230,6 +237,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
             currentIndex: model.currentIndex,
             bundleURL: model.bundleURL,
             showsSecondaryGPS: model.showsBothGPSTrajectories,
+            onlySecondaryGPS: model.showsOnlySecondaryGPSTrajectory,
             activeIsPrimary: model.activeGPSSource == .primary,
             view: view
         )
@@ -244,6 +252,8 @@ private struct FlightPathScene: PlatformViewRepresentable {
 
     final class Coordinator: NSObject {
         let scene = SCNScene()
+        private let initialZoom: CGFloat
+
         private let marker = SCNNode(
             geometry: SCNSphere(radius: 0.045)
         )
@@ -260,9 +270,12 @@ private struct FlightPathScene: PlatformViewRepresentable {
         private var lastTrajectoryEndTime: TimeInterval?
         private var cameraTarget: SCNVector3?
         private var appliedZoomCommand = 0
+        /// Trace le champ `gps2` des échantillons à la place de leur position principale.
+        private var tracksSecondaryOnly = false
         private var colorComponentCache: [PlatformColor: (Float, Float, Float, Float)] = [:]
 
-        override init() {
+        init(initialZoom: CGFloat) {
+            self.initialZoom = initialZoom
             super.init()
             marker.geometry?.firstMaterial?.diffuse.contents = PlatformColor.systemRed
             scene.rootNode.addChildNode(marker)
@@ -280,9 +293,12 @@ private struct FlightPathScene: PlatformViewRepresentable {
             currentIndex: Int,
             bundleURL: URL?,
             showsSecondaryGPS: Bool,
+            onlySecondaryGPS: Bool,
             activeIsPrimary: Bool,
             view: SCNView
         ) {
+            // GPS2 seul : `gps2` porte le GPS2 quand le principal est actif, sinon c'est l'échantillon lui-même.
+            tracksSecondaryOnly = onlySecondaryGPS && activeIsPrimary
             guard let first = samples.first, samples.indices.contains(currentIndex) else { return }
             let currentSample = samples[currentIndex]
             let bundleChanged = configuredBundleURL != bundleURL
@@ -305,7 +321,9 @@ private struct FlightPathScene: PlatformViewRepresentable {
             // Avec 2 GPS : GPS principal en bleu uni, GPS2 en rose uni (au lieu des couleurs de vitesse).
             let principalColor = PlatformColor.systemBlue
             let secondaryColor = PlatformColor.systemPink
-            mainLineColor = showsSecondaryGPS ? (activeIsPrimary ? principalColor : secondaryColor) : nil
+            mainLineColor = onlySecondaryGPS
+                ? secondaryColor
+                : showsSecondaryGPS ? (activeIsPrimary ? principalColor : secondaryColor) : nil
             otherLineColor = activeIsPrimary ? secondaryColor : principalColor
 
             let shouldRefreshTrajectory = bundleChanged
@@ -384,7 +402,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
 
         func updateMarker(sample: FlightSample, showsSecondaryGPS: Bool, activeIsPrimary: Bool, view: SCNView) {
             guard let reference else { return }
-            let position = position(for: sample, reference: reference)
+            let position = trackPosition(for: sample, reference: reference)
             marker.position = position
             marker.geometry?.firstMaterial?.diffuse.contents = mainLineColor ?? PlatformColor.systemRed
             secondaryMarker.geometry?.firstMaterial?.diffuse.contents = otherLineColor
@@ -412,10 +430,14 @@ private struct FlightPathScene: PlatformViewRepresentable {
                     camera.position.z + target.z - previousTarget.z
                 )
             } else {
+                let zoom = Double(initialZoom)
+                let dx = 3.2 / zoom
+                let dy = 2.4 / zoom
+                let dz = 4.8 / zoom
                 camera.position = SCNVector3(
-                    target.x + 3.2,
-                    target.y + 2.4,
-                    target.z + 4.8
+                    Double(target.x) + dx,
+                    Double(target.y) + dy,
+                    Double(target.z) + dz
                 )
             }
             camera.look(at: target)
@@ -453,7 +475,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
 
         private func addTrajectory(samples: [FlightSample]) {
             guard let reference, samples.count > 1 else { return }
-            let points = samples.map { position(for: $0, reference: reference) }
+            let points = samples.map { trackPosition(for: $0, reference: reference) }
             let colors = samples.map { mainLineColor ?? speedColor($0.speed) }
 
             let visualExtent = points.reduce(SCNFloat(0)) { extent, vertex in
@@ -473,7 +495,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
                 let previousSlot = Int(samples[index - 1].elapsed / guideInterval)
                 let currentSlot = Int(samples[index].elapsed / guideInterval)
                 guard currentSlot != previousSlot else { continue }
-                let position = position(for: samples[index], reference: reference)
+                let position = trackPosition(for: samples[index], reference: reference)
                 guard position.y > 0.02 else { continue }
                 let guide = SCNNode(
                     geometry: lineGeometry(
@@ -516,7 +538,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
 
         private func addGround(samples: [FlightSample]) {
             guard let reference else { return }
-            let positions = samples.map { position(for: $0, reference: reference) }
+            let positions = samples.map { trackPosition(for: $0, reference: reference) }
             let horizontalExtent = max(
                 6,
                 positions.reduce(0) { maximum, position in
@@ -666,6 +688,14 @@ private struct FlightPathScene: PlatformViewRepresentable {
             geometry.firstMaterial?.diffuse.contents = color
             geometry.firstMaterial?.lightingModel = .constant
             return geometry
+        }
+
+        /// Position tracée : celle du GPS2 en mode « GPS2 seul », sinon celle de l'échantillon.
+        private func trackPosition(for sample: FlightSample, reference: FlightReference) -> SCNVector3 {
+            if tracksSecondaryOnly, let secondary = sample.gps2 {
+                return position(for: secondary, reference: reference)
+            }
+            return position(for: sample, reference: reference)
         }
 
         private func position(
@@ -904,9 +934,13 @@ private struct FlightPathLoadHistory: View {
     }
 }
 
-private struct FlightPathAltitudeScale: View {
+/// Jauges d'altitude (ft) et de vitesse verticale (ft/min) accolées ; les valeurs sont empilées à leur gauche.
+/// La vitesse verticale est une barre signée depuis le zéro, échelle ±2 000 ft/min.
+private struct FlightPathAltitudeVerticalSpeedScale: View {
     let altitude: Double
     let maximumAltitude: Double
+    let verticalSpeed: Double
+    private let verticalSpeedRange = 2_000.0
     @Environment(\.colorScheme) private var colorScheme
 
     private var labelColor: Color {
@@ -915,26 +949,61 @@ private struct FlightPathAltitudeScale: View {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 5) {
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("\(altitude, format: .number.precision(.fractionLength(0))) ft")
-                    .font(.caption.monospacedDigit().bold())
-                Text("\(maximumAltitude, format: .number.precision(.fractionLength(0))) max")
-                    .font(.system(size: 8).monospacedDigit())
-            }
-
-            GeometryReader { proxy in
-                let ratio = max(0, min(1, altitude / max(1, maximumAltitude)))
-                ZStack(alignment: .bottom) {
-                    Rectangle().fill(.gray.opacity(0.25))
-                    Rectangle()
-                        .fill(altitude >= 3_000 && altitude <= 5_000 ? .green : .orange)
-                        .frame(height: proxy.size.height * ratio)
+            VStack(alignment: .trailing, spacing: 8) {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(altitude, format: .number.precision(.fractionLength(0))) ft")
+                        .font(.caption.monospacedDigit().bold())
+                    Text("\(maximumAltitude, format: .number.precision(.fractionLength(0))) max")
+                        .font(.system(size: 8).monospacedDigit())
+                }
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(verticalSpeed, format: .number.precision(.fractionLength(0)))")
+                        .font(.caption.monospacedDigit().bold())
+                    Text("ft/min")
+                        .font(.system(size: 8))
                 }
             }
-            .frame(width: 9, height: 82)
+            // Largeur fixe : sinon le nombre de caractères des valeurs décale les jauges voisines.
+            .frame(width: 78, alignment: .trailing)
+
+            HStack(alignment: .bottom, spacing: 0) {
+                altitudeBar
+                verticalSpeedBar
+            }
         }
         .foregroundStyle(labelColor)
         .padding(6)
+    }
+
+    private var altitudeBar: some View {
+        GeometryReader { proxy in
+            let ratio = max(0, min(1, altitude / max(1, maximumAltitude)))
+            ZStack(alignment: .bottom) {
+                Rectangle().fill(.gray.opacity(0.25))
+                Rectangle()
+                    .fill(altitude >= 3_000 && altitude <= 5_000 ? .green : .orange)
+                    .frame(height: proxy.size.height * ratio)
+            }
+        }
+        .frame(width: 9, height: 82)
+    }
+
+    private var verticalSpeedBar: some View {
+        GeometryReader { proxy in
+            let height = proxy.size.height
+            let clamped = max(-verticalSpeedRange, min(verticalSpeedRange, verticalSpeed))
+            let zero = height / 2
+            let position = height * (verticalSpeedRange - clamped) / (2 * verticalSpeedRange)
+            ZStack(alignment: .topLeading) {
+                Rectangle().fill(.gray.opacity(0.25))
+                Rectangle()
+                    .fill(verticalSpeed >= 0 ? Color.green : Color.orange)
+                    .frame(height: abs(zero - position))
+                    .offset(y: min(zero, position))
+                Rectangle().fill(.gray).frame(height: 1).offset(y: zero)
+            }
+        }
+        .frame(width: 9, height: 82)
     }
 }
 

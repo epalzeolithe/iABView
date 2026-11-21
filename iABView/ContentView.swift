@@ -384,6 +384,7 @@ struct ContentView: View {
                 #endif
 
                 Menu {
+                    Text("Pitch de montage : \(model.mountingPitch, format: .number.precision(.fractionLength(0...1)))°")
                     Button("Pitch caméra +1°") {
                         model.adjustMountingPitch(by: 1)
                     }
@@ -394,7 +395,7 @@ struct ContentView: View {
                         model.calibrateAtCurrentFrame()
                     }
                     Divider()
-                    Text("Décalage GPS : \(model.gpsOffset, format: .number.precision(.fractionLength(1))) s")
+                    Text("Décalage GPS : \(model.gpsOffset, format: .number.precision(.fractionLength(0...2))) s")
                     Button("Avancer le GPS de 1 s (GPS en retard)") {
                         model.adjustGPSOffset(by: 1)
                     }
@@ -406,6 +407,13 @@ struct ContentView: View {
                     }
                     Button("Retarder le GPS de 1 s (GPS en avance)") {
                         model.adjustGPSOffset(by: -1)
+                    }
+                    Button(model.isSearchingGPSOffset ? "Recherche du décalage GPS…" : "Chercher le décalage GPS automatiquement") {
+                        Task { await model.autoDetectGPSOffset() }
+                    }
+                    .disabled(model.isSearchingGPSOffset || model.samples.isEmpty)
+                    if let message = model.gpsOffsetSearchMessage {
+                        Text(message)
                     }
                     Button("Réinitialiser le décalage GPS") {
                         model.resetGPSOffset()
@@ -424,13 +432,6 @@ struct ContentView: View {
                         )
                     )
                     Toggle(
-                        "Afficher la grille verticale",
-                        isOn: Binding(
-                            get: { model.showsVerticalGrid },
-                            set: { _ in model.toggleVerticalGrid() }
-                        )
-                    )
-                    Toggle(
                         "Afficher la traînée 3D",
                         isOn: Binding(
                             get: { model.showsTrajectoryTrail },
@@ -444,27 +445,62 @@ struct ContentView: View {
                             set: { _ in model.toggleAbsoluteHeading() }
                         )
                     )
-                    if model.hasSecondaryGPS {
+                    if model.hasFGPXAttitude {
                         Divider()
                         Toggle(
-                            "Source GPS : principal GNS3000",
+                            "Attitude et accélérations : Gyroflow",
+                            isOn: Binding(
+                                get: { model.activeAttitudeSource == .gyroflow },
+                                set: { _ in model.setAttitudeSource(.gyroflow) }
+                            )
+                        )
+                        Toggle(
+                            "Attitude et accélérations : RaceBox Mini S",
+                            isOn: Binding(
+                                get: { model.activeAttitudeSource == .racebox },
+                                set: { _ in model.setAttitudeSource(.racebox) }
+                            )
+                        )
+                    }
+                    if model.hasSecondaryGPS || model.hasTertiaryGPS {
+                        Divider()
+                        Toggle(
+                            "Source GPS : principal",
                             isOn: Binding(
                                 get: { model.activeGPSSource == .primary },
                                 set: { _ in model.setGPSSource(.primary) }
                             )
                         )
-                        Toggle(
-                            "Source GPS : GPS2 GPX",
-                            isOn: Binding(
-                                get: { model.activeGPSSource == .secondary },
-                                set: { _ in model.setGPSSource(.secondary) }
+                        if model.hasSecondaryGPS {
+                            Toggle(
+                                "Source GPS : GPS2 GPX",
+                                isOn: Binding(
+                                    get: { model.activeGPSSource == .secondary },
+                                    set: { _ in model.setGPSSource(.secondary) }
+                                )
                             )
-                        )
+                        }
+                        if model.hasTertiaryGPS {
+                            Toggle(
+                                "Source GPS : GPS3 FGPX",
+                                isOn: Binding(
+                                    get: { model.activeGPSSource == .tertiary },
+                                    set: { _ in model.setGPSSource(.tertiary) }
+                                )
+                            )
+                        }
                         Toggle(
                             "Afficher les 2 GPS en 3D",
                             isOn: Binding(
                                 get: { model.showsBothGPSTrajectories },
                                 set: { _ in model.toggleBothGPSTrajectories() }
+                            )
+                        )
+                        Toggle(
+                            "Afficher uniquement le GPS2 en 3D",
+                            isOn: Binding(
+                                get: { model.showsOnlySecondaryGPSTrajectory },
+                                set: { _ in model.toggleOnlySecondaryGPSTrajectory() }
                             )
                         )
                         Divider()
@@ -613,6 +649,19 @@ struct FlightSidebar: View {
     /// Incrémenté après chaque changement d'association pour réévaluer les symboles de la liste.
     @State private var associationsRevision = 0
 
+    #if os(iOS)
+    /// Numéro de build (Info.plist) et date de compilation (date de modification de l'exécutable).
+    private var buildNumberText: String {
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        var text = "Build \(build)"
+        if let url = Bundle.main.executableURL,
+           let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate {
+            text += " — " + date.formatted(date: .abbreviated, time: .shortened)
+        }
+        return text
+    }
+    #endif
+
     var body: some View {
         List {
             Section("Vol") {
@@ -728,6 +777,13 @@ struct FlightSidebar: View {
         }
         .navigationTitle("ABView")
         #if os(iOS)
+        .safeAreaInset(edge: .bottom) {
+            Text(buildNumberText)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+        }
         .toolbar {
             if isRunningOnIPhone, bundleName != nil {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1049,7 +1105,7 @@ struct FlightWorkspace: View {
                     #else
                     let compactFlightPath = true
                     #endif
-                    flightPathPane(isCompact: compactFlightPath)
+                    flightPathPane(isCompact: compactFlightPath, initialZoom: 1.3)
                         .frame(width: insetWidth, height: insetHeight)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                         .padding(6)
@@ -1083,7 +1139,7 @@ struct FlightWorkspace: View {
                     .allowsHitTesting(false)
                 }
 
-                ObservationScope { arestiBadge(alignment: .bottom, bottomInset: 44) }
+                ObservationScope { arestiBadge(alignment: .bottom, bottomInset: 56) }
 
                 // Pastilles GS (km/h) et altitude (ft), sans libellé, en bas au centre.
                 ObservationScope { speedAltitudePills }
@@ -1199,7 +1255,7 @@ struct FlightWorkspace: View {
 
     private var speedAltitudePills: some View {
         let sample = model.currentSample
-        return HStack(spacing: 8) {
+        return HStack(spacing: 10) {
             pill(String(format: "%.0f km/h", sample?.speed ?? 0), color: .green)
             pill(String(format: "%.0f ft", sample?.altitude ?? 0), color: .blue)
             // Même code couleur que le cadre de la vidéo et la jauge de la trajectoire 3D.
@@ -1212,10 +1268,10 @@ struct FlightWorkspace: View {
 
     private func pill(_ text: String, color: Color) -> some View {
         Text(text)
-            .font(.callout.monospacedDigit().bold())
+            .font(.title2.monospacedDigit().bold())
             .foregroundStyle(.white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
             .background(color.opacity(0.75), in: Capsule())
     }
 
@@ -1392,9 +1448,9 @@ struct FlightWorkspace: View {
         #endif
     }
 
-    private func flightPathPane(isCompact: Bool = false) -> some View {
+    private func flightPathPane(isCompact: Bool = false, initialZoom: CGFloat = 1) -> some View {
         ZStack(alignment: .bottom) {
-            FlightPath3DView(model: model, isCompact: isCompact)
+            FlightPath3DView(model: model, isCompact: isCompact, initialZoom: initialZoom)
         }
         .clipShape(RoundedRectangle(cornerRadius: 7))
         #if !os(macOS)
@@ -1415,7 +1471,6 @@ struct FlightWorkspace: View {
             mountingPitch: model.mountingPitch,
             isInverted: model.isCameraInverted,
             showsAxes: model.shows3DAxes,
-            showsVerticalGrid: model.showsVerticalGrid,
             showsTrajectoryTrail: model.showsTrajectoryTrail,
             usesAbsoluteHeading: model.usesAbsoluteHeading,
             accelerationX: sample?.accelerationX ?? 0,
@@ -1454,6 +1509,7 @@ struct FlightWorkspace: View {
 /// Switchs « 360 » et « Suivi » de la barre d'outils.
 private struct Video360Toggles: View {
     let model: FlightViewModel
+    @AppStorage(Video360Projection.storageKey) private var projection = Video360Projection.fisheye
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1480,6 +1536,17 @@ private struct Video360Toggles: View {
             )
             .disabled(!model.isVideo360Enabled || !model.isVideo360DynamicAllowed)
             .help("Suivi 360° dynamique : les accélérations font varier le tangage et l’inclinaison du regard")
+
+            Menu {
+                Picker("Projection 360°", selection: $projection) {
+                    ForEach(Video360Projection.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Label("Projection 360°", systemImage: "globe")
+            }
+            .disabled(!model.isVideo360Enabled)
+            .help("Mode de projection de la vidéo 360°")
         }
         .padding(.horizontal, 6)
     }
@@ -1513,6 +1580,18 @@ private struct ChaseCamPane: View {
         // Pas de calque par-dessus la vue SceneKit : elle doit recevoir la souris (orbite, zoom).
         // Les options et l'ouverture de la fenêtre passent par un petit menu en coin.
         .overlay(alignment: .topTrailing) {
+            HStack(spacing: 6) {
+            // Cadenas : conserve l'angle de caméra choisi au glisser après le relâchement de la souris.
+            Button {
+                options.locksOrbit.toggle()
+            } label: {
+                Image(systemName: options.locksOrbit ? "lock.circle.fill" : "lock.open.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white, .black.opacity(0.55))
+            }
+            .buttonStyle(.plain)
+            .help("Verrouiller l'angle de la caméra après un glisser à la souris")
+            .accessibilityLabel("Verrouiller l'angle de la chase cam")
             Menu {
                 ForEach(ChaseCam3DPreset.allCases) { preset in
                     Button {
@@ -1540,9 +1619,10 @@ private struct ChaseCamPane: View {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
+            .accessibilityLabel("Options de la chase cam")
+            }
             .padding(6)
             .padding(.trailing, menuTrailingInset)
-            .accessibilityLabel("Options de la chase cam")
         }
         .accessibilityLabel("Chase cam 3D")
     }

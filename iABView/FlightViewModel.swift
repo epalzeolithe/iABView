@@ -11,6 +11,15 @@ import Observation
 enum GPSSourceChoice: Sendable {
     case primary
     case secondary
+    /// GPS3 (colonnes `gps3_*`, p. ex. le .fgpx de RaceBoxStudio).
+    case tertiary
+}
+
+/// Origine de l'attitude de l'avion (quaternion) et des accélérations (facteur de charge).
+enum AttitudeSourceChoice: Sendable {
+    case gyroflow
+    /// .fgpx de RaceBoxStudio (colonnes `fgpx_*`).
+    case racebox
 }
 
 struct RecentBundle: Identifiable, Hashable, Sendable {
@@ -41,6 +50,9 @@ final class FlightViewModel {
     /// Avance du GPS en secondes (mémorisée par ABV dans gps_offset.txt) : positive, le GPS est
     /// affiché plus tôt ; à utiliser quand la trajectoire GPS est en retard sur la vidéo.
     private(set) var gpsOffset = 0.0
+    private(set) var isSearchingGPSOffset = false
+    /// Résultat de la dernière recherche automatique du décalage GPS.
+    private(set) var gpsOffsetSearchMessage: String?
     private(set) var chartSamples: [FlightSample] = []
     private(set) var routeCoordinates: [CLLocationCoordinate2D] = []
     private(set) var bookmarks: [FlightBookmark] = [] {
@@ -68,6 +80,12 @@ final class FlightViewModel {
     private(set) var aircraftModelURL = Bundle.main.url(forResource: "CAP10", withExtension: "usdz")
         ?? Bundle.main.url(forResource: "CAP10", withExtension: "stl")
     private(set) var mountingPitch = 15.0
+    /// Origine de l'attitude 3D et des accélérations ; le calage de montage est propre à chaque source
+    /// (celui du RaceBox est déjà déduit de l'attitude : 0° par défaut).
+    private(set) var activeAttitudeSource: AttitudeSourceChoice = .gyroflow
+    private(set) var hasFGPXAttitude = false
+    private var gyroflowMountingPitch = 15.0
+    private var raceboxMountingPitch = 0.0
     private(set) var isCameraInverted = false
     private(set) var isTimelineZoomed = false
     private(set) var frontVideoOffset: TimeInterval = 0
@@ -78,7 +96,6 @@ final class FlightViewModel {
     private(set) var maximumAltitude = 0.0
     private(set) var maximumSpeed = 0.0
     private(set) var shows3DAxes = true
-    private(set) var showsVerticalGrid = false
     private(set) var showsTrajectoryTrail = true
     /// Vrai tant que la fenêtre Cam 3D est ouverte : l'incrustation est alors retirée pour économiser du CPU.
     private(set) var isChaseCam3DWindowOpen = false
@@ -88,6 +105,8 @@ final class FlightViewModel {
     private(set) var activeGPSSource: GPSSourceChoice = .primary
     /// Affiche aussi l'autre jeu GPS dans la vue trajectoire 3D.
     private(set) var showsBothGPSTrajectories = false
+    /// Vue trajectoire 3D : ne trace que le GPS2 (GPX), sans le GPS principal.
+    private(set) var showsOnlySecondaryGPSTrajectory = false
     private(set) var secondaryMaximumAltitude = 0.0
     private(set) var secondaryMaximumSpeed = 0.0
     private(set) var isAudioMuted = false
@@ -399,6 +418,7 @@ final class FlightViewModel {
                 }.value
 
                 rawSamples = refreshedBundle.samples
+                hasFGPXAttitude = rawSamples.contains { $0.fgpxAttitude != nil }
                 metar = updatedReadings
                 refreshSamples()
                 updateLoadFactorExtrema()
@@ -560,6 +580,20 @@ final class FlightViewModel {
         saveCalibration()
     }
 
+    func setAttitudeSource(_ source: AttitudeSourceChoice) {
+        let target: AttitudeSourceChoice = source == .racebox && hasFGPXAttitude ? .racebox : .gyroflow
+        guard target != activeAttitudeSource else { return }
+        // Chaque source garde son propre calage de montage.
+        switch activeAttitudeSource {
+        case .gyroflow: gyroflowMountingPitch = mountingPitch
+        case .racebox: raceboxMountingPitch = mountingPitch
+        }
+        activeAttitudeSource = target
+        mountingPitch = target == .racebox ? raceboxMountingPitch : gyroflowMountingPitch
+        refreshSamples()
+        updateLoadFactorExtrema()
+    }
+
     func toggleCameraInversion() {
         isCameraInverted.toggle()
         saveCalibration()
@@ -575,8 +609,112 @@ final class FlightViewModel {
         setGPSOffset(0)
     }
 
+    /// Recherche automatique du décalage GPS : corrèle le tangage issu de l'IMU avec la pente de
+    /// trajectoire du GPS (arcsin de la vitesse verticale sur la vitesse sol) pour chaque décalage
+    /// candidat, et retient le meilleur. Rien n'est appliqué si la corrélation reste faible.
+    /// Si l'ABV contient aussi l'attitude RaceBox (`fgpx_*`), on compare plutôt directement les deux IMU
+    /// (Gyroflow / caméra et RaceBox) : bien plus précis que la pente GPS.
+    func autoDetectGPSOffset() async {
+        guard !isSearchingGPSOffset, rawSamples.count > 20 else { return }
+        isSearchingGPSOffset = true
+        gpsOffsetSearchMessage = nil
+        let source = Self.selectingAttitude(activeAttitudeSource, in: Self.selectingGPS(activeGPSSource, in: rawSamples))
+        let pitch = mountingPitch
+        let inverted = isCameraInverted
+        let compareIMUs = hasFGPXAttitude
+        let raw = rawSamples
+        let result = await Task.detached(priority: .userInitiated) {
+            compareIMUs
+                ? Self.estimateGPSOffsetFromRaceBox(in: raw)
+                : Self.estimateGPSOffset(in: source, mountingPitch: pitch, isInverted: inverted)
+        }.value
+        isSearchingGPSOffset = false
+        guard let result else {
+            gpsOffsetSearchMessage = "Décalage GPS introuvable : signal IMU ou GPS plat, ou vol trop court."
+            return
+        }
+        guard result.correlation >= 0.4 else {
+            let offsetText = result.offset.formatted(.number.precision(.fractionLength(2)))
+            let correlationText = result.correlation.formatted(.number.precision(.fractionLength(2)))
+            gpsOffsetSearchMessage = "Corrélation trop faible (\(correlationText) à \(offsetText) s) : décalage non appliqué."
+            return
+        }
+        setGPSOffset(result.offset)
+        let offsetText = result.offset.formatted(.number.precision(.fractionLength(2)))
+        let correlationText = result.correlation.formatted(.number.precision(.fractionLength(2)))
+        gpsOffsetSearchMessage = "Décalage trouvé : \(offsetText) s (corrélation \(correlationText))"
+    }
+
+    /// Meilleur décalage dans ±60 s (limite du réglage) (pas de 0,1 s) et sa corrélation de Pearson, ou nil si le signal est plat.
+    nonisolated private static func estimateGPSOffset(
+        in samples: [FlightSample], mountingPitch: Double, isInverted: Bool
+    ) -> (offset: Double, correlation: Double)? {
+        guard let first = samples.first, let last = samples.last else { return nil }
+        let step = 0.1
+        let count = Int((last.elapsed - first.elapsed) / step) + 1
+        guard count > 300 else { return nil }
+        // Rééchantillonnage à 10 Hz : tangage IMU et pente de trajectoire GPS (degrés).
+        var imu = [Double](repeating: 0, count: count)
+        var gps = [Double](repeating: 0, count: count)
+        var index = 0
+        for k in 0..<count {
+            let time = first.elapsed + Double(k) * step
+            while index < samples.count - 1, samples[index + 1].elapsed <= time { index += 1 }
+            let sample = samples[index]
+            imu[k] = sample.attitude(mountingPitch: mountingPitch, isInverted: isInverted).pitch
+            let groundSpeed = sample.speed / 3.6                 // km/h → m/s
+            let climb = sample.verticalSpeed * 0.3048 / 60       // ft/min → m/s
+            gps[k] = groundSpeed > 5 ? atan2(climb, groundSpeed) * 180 / .pi : 0
+        }
+        let maxLag = Int(60 / step)
+        var best: (offset: Double, correlation: Double)?
+        for lag in -maxLag...maxLag {
+            // Le GPS à l'instant t + offset doit ressembler à l'IMU à l'instant t.
+            let range = max(0, -lag)..<min(count, count - lag)
+            guard range.count > 200 else { continue }
+            var sumA = 0.0, sumB = 0.0, sumAA = 0.0, sumBB = 0.0, sumAB = 0.0
+            for k in range {
+                let a = imu[k], b = gps[k + lag]
+                sumA += a; sumB += b; sumAA += a * a; sumBB += b * b; sumAB += a * b
+            }
+            let n = Double(range.count)
+            let varianceA = sumAA - sumA * sumA / n
+            let varianceB = sumBB - sumB * sumB / n
+            guard varianceA > 1e-6, varianceB > 1e-6 else { continue }
+            let correlation = (sumAB - sumA * sumB / n) / (varianceA * varianceB).squareRoot()
+            if best == nil || correlation > best!.correlation {
+                best = (Double(lag) * step, correlation)
+            }
+        }
+        return best
+    }
+
+    /// Décalage GPS par comparaison des deux IMU (caméra `x4_*` et RaceBox `fgpx_*`) : voir `IMUOffsetEstimator`.
+    /// Recherche limitée aux 30 premières minutes (le premier fichier caméra) : les fichiers suivants ont leur
+    /// propre décalage, déjà corrigé ailleurs, et fausseraient la corrélation.
+    nonisolated private static func estimateGPSOffsetFromRaceBox(
+        in allSamples: [FlightSample]
+    ) -> (offset: Double, correlation: Double)? {
+        guard let start = allSamples.first?.elapsed else { return nil }
+        let samples = Array(allSamples.prefix { $0.elapsed - start <= 30 * 60 })
+        func unit(_ w: Double, _ x: Double, _ y: Double, _ z: Double) -> simd_quatd? {
+            let q = simd_quatd(ix: x, iy: y, iz: z, r: w)
+            let length = simd_length(q.vector) + abs(q.real)
+            return length.isFinite && length > 1e-6 ? q.normalized : nil
+        }
+        return IMUOffsetEstimator.estimate(
+            times: samples.map(\.elapsed),
+            camera: samples.map { unit($0.quaternionW, $0.quaternionX, $0.quaternionY, $0.quaternionZ) },
+            raceBox: samples.map { sample in
+                sample.fgpxAttitude.flatMap {
+                    unit($0.quaternionW, $0.quaternionX, $0.quaternionY, $0.quaternionZ)
+                }
+            }
+        )
+    }
+
     private func setGPSOffset(_ value: Double) {
-        let rounded = (max(-60, min(60, value)) * 10).rounded() / 10
+        let rounded = (max(-60, min(60, value)) * 100).rounded() / 100
         guard rounded != gpsOffset else { return }
         gpsOffset = rounded
         refreshSamples()
@@ -586,7 +724,11 @@ final class FlightViewModel {
     /// Recalcule `samples` (GPS décalé) et tout ce qui en dérive. L'indice courant reste valable :
     /// le nombre d'échantillons et leurs temps ne changent pas.
     private func refreshSamples() {
-        samples = Self.applyingGPSOffset(gpsOffset, to: Self.selectingGPS(activeGPSSource, in: rawSamples))
+        samples = Self.applyingGPSOffset(
+            gpsOffset,
+            to: Self.selectingAttitude(activeAttitudeSource, in: Self.selectingGPS(activeGPSSource, in: rawSamples)),
+            shiftsAttitude: activeAttitudeSource == .racebox
+        )
         samplesRevision += 1
         let strideValue = max(1, samples.count / 2_500)
         chartSamples = samples.enumerated().compactMap { index, sample in
@@ -605,10 +747,11 @@ final class FlightViewModel {
 
     /// Avec le GPS2 actif, ses valeurs prennent la place des champs GPS principaux (le vent reste celui
     /// de l'ABV) et le GPS principal passe dans `gps2`, pour pouvoir afficher les deux trajectoires.
+    /// Idem avec le GPS3 (le GPS2 d'origine n'est alors plus accessible).
     nonisolated private static func selectingGPS(_ source: GPSSourceChoice, in raw: [FlightSample]) -> [FlightSample] {
-        guard source == .secondary else { return raw }
+        guard source != .primary else { return raw }
         return raw.map { sample in
-            guard let other = sample.gps2 else { return sample }
+            guard let other = source == .secondary ? sample.gps2 : sample.gps3 else { return sample }
             return FlightSample(
                 id: sample.id, timestamp: sample.timestamp, elapsed: sample.elapsed,
                 latitude: other.latitude, longitude: other.longitude, altitude: other.altitude,
@@ -624,15 +767,41 @@ final class FlightViewModel {
                     speed: sample.speed, heading: sample.heading, verticalSpeed: sample.verticalSpeed,
                     indicatedAirspeed: sample.indicatedAirspeed
                 ),
+                gps3: source == .secondary ? sample.gps3 : nil,
+                fgpxAttitude: sample.fgpxAttitude,
                 satellites: nil, // le compte de satellites décrit le GPS principal
                 hdop: nil
             )
         }
     }
 
+    /// Avec la source RaceBox, le quaternion et les accélérations du .fgpx prennent la place de ceux de Gyroflow
+    /// (là où le .fgpx n'a pas de valeur, Gyroflow est conservé).
+    nonisolated private static func selectingAttitude(_ source: AttitudeSourceChoice, in raw: [FlightSample]) -> [FlightSample] {
+        guard source == .racebox else { return raw }
+        return raw.map { sample in
+            guard let rb = sample.fgpxAttitude else { return sample }
+            return FlightSample(
+                id: sample.id, timestamp: sample.timestamp, elapsed: sample.elapsed,
+                latitude: sample.latitude, longitude: sample.longitude, altitude: sample.altitude,
+                speed: sample.speed, heading: sample.heading, verticalSpeed: sample.verticalSpeed,
+                indicatedAirspeed: sample.indicatedAirspeed,
+                windSpeed: sample.windSpeed, windDirection: sample.windDirection,
+                accelerationX: rb.accelerationX, accelerationY: rb.accelerationY, accelerationZ: rb.accelerationZ,
+                quaternionW: rb.quaternionW, quaternionX: rb.quaternionX,
+                quaternionY: rb.quaternionY, quaternionZ: rb.quaternionZ,
+                gps2: sample.gps2, gps3: sample.gps3, fgpxAttitude: rb,
+                satellites: sample.satellites, hdop: sample.hdop
+            )
+        }
+    }
+
     /// Reprend, pour chaque instant, les champs dérivés du GPS (position, altitude, vitesses, cap,
-    /// vent) à l'instant `elapsed + offset` ; orientation et accélération restent à leur instant.
-    nonisolated private static func applyingGPSOffset(_ offset: Double, to raw: [FlightSample]) -> [FlightSample] {
+    /// vent) à l'instant `elapsed + offset` ; orientation et accélération restent à leur instant, sauf avec
+    /// `shiftsAttitude` (attitude RaceBox, sur la même horloge que son GPS : elle subit le même décalage).
+    nonisolated private static func applyingGPSOffset(
+        _ offset: Double, to raw: [FlightSample], shiftsAttitude: Bool = false
+    ) -> [FlightSample] {
         guard offset != 0, raw.count > 1 else { return raw }
         var result = raw
         var source = 0
@@ -645,15 +814,19 @@ final class FlightViewModel {
                   abs(raw[source - 1].elapsed - target) < abs(raw[source].elapsed - target) { source -= 1 }
             let own = raw[index]
             let gps = raw[source]
+            let attitudeOwner = shiftsAttitude ? gps : own
             result[index] = FlightSample(
                 id: own.id, timestamp: own.timestamp, elapsed: own.elapsed,
                 latitude: gps.latitude, longitude: gps.longitude, altitude: gps.altitude,
                 speed: gps.speed, heading: gps.heading, verticalSpeed: gps.verticalSpeed,
                 indicatedAirspeed: gps.indicatedAirspeed, windSpeed: gps.windSpeed, windDirection: gps.windDirection,
-                accelerationX: own.accelerationX, accelerationY: own.accelerationY, accelerationZ: own.accelerationZ,
-                quaternionW: own.quaternionW, quaternionX: own.quaternionX,
-                quaternionY: own.quaternionY, quaternionZ: own.quaternionZ,
+                accelerationX: attitudeOwner.accelerationX, accelerationY: attitudeOwner.accelerationY,
+                accelerationZ: attitudeOwner.accelerationZ,
+                quaternionW: attitudeOwner.quaternionW, quaternionX: attitudeOwner.quaternionX,
+                quaternionY: attitudeOwner.quaternionY, quaternionZ: attitudeOwner.quaternionZ,
                 gps2: gps.gps2,
+                gps3: gps.gps3,
+                fgpxAttitude: attitudeOwner.fgpxAttitude,
                 satellites: gps.satellites,
                 hdop: gps.hdop
             )
@@ -783,27 +956,43 @@ final class FlightViewModel {
         shows3DAxes.toggle()
     }
 
-    func toggleVerticalGrid() {
-        showsVerticalGrid.toggle()
-    }
-
     var hasSecondaryGPS: Bool {
         rawSamples.first?.gps2 != nil
     }
 
+    var hasTertiaryGPS: Bool {
+        rawSamples.first?.gps3 != nil
+    }
+
     func setGPSSource(_ source: GPSSourceChoice) {
-        let target = hasSecondaryGPS ? source : .primary
+        let target: GPSSourceChoice = switch source {
+        case .primary: .primary
+        case .secondary: hasSecondaryGPS ? .secondary : .primary
+        case .tertiary: hasTertiaryGPS ? .tertiary : .primary
+        }
         guard target != activeGPSSource else { return }
         activeGPSSource = target
         refreshSamples()
     }
 
     func toggleGPSSource() {
-        setGPSSource(activeGPSSource == .primary ? .secondary : .primary)
+        // Principal → GPS2 → GPS3 (selon les jeux présents) → principal.
+        switch activeGPSSource {
+        case .primary: setGPSSource(hasSecondaryGPS ? .secondary : .tertiary)
+        case .secondary: setGPSSource(hasTertiaryGPS ? .tertiary : .primary)
+        case .tertiary: setGPSSource(.primary)
+        }
     }
 
     func toggleBothGPSTrajectories() {
         showsBothGPSTrajectories.toggle()
+        if showsBothGPSTrajectories { showsOnlySecondaryGPSTrajectory = false }
+        samplesRevision += 1
+    }
+
+    func toggleOnlySecondaryGPSTrajectory() {
+        showsOnlySecondaryGPSTrajectory.toggle()
+        if showsOnlySecondaryGPSTrajectory { showsBothGPSTrajectories = false }
         samplesRevision += 1
     }
 
@@ -1006,6 +1195,10 @@ final class FlightViewModel {
     private func apply(_ bundle: FlightBundle) {
         bundleURL = bundle.url
         rawSamples = bundle.samples
+        hasFGPXAttitude = rawSamples.contains { $0.fgpxAttitude != nil }
+        // Données du .fgpx disponibles : attitude RaceBox par défaut (le calage est repris plus bas).
+        activeAttitudeSource = hasFGPXAttitude ? .racebox : .gyroflow
+        raceboxMountingPitch = 0
         bookmarks = bundle.bookmarks
         adoptFigureCodes(from: bundle.bookmarks)
         // Fichier existant sans codes alors que l'appareil connaît des associations : on les y inscrit une fois.
@@ -1017,7 +1210,10 @@ final class FlightViewModel {
         playbackCorrectionCount = 0
 
         loadGPSOffset()
-        activeGPSSource = .primary
+        // GPS du .fgpx par défaut : le GPS principal s'il l'est déjà, sinon le GPS3.
+        let fgpxRole = (try? String(contentsOf: bundle.url.appendingPathComponent("fgpx_gps_role.txt"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        activeGPSSource = hasTertiaryGPS && fgpxRole != "fgpx" ? .tertiary : .primary
         refreshSamples()
 
         configure(player: frontPlayer, file: "front.mp4")
@@ -1026,13 +1222,21 @@ final class FlightViewModel {
         isVideo360Enabled = false
         isVideo360DynamicEnabled = false
         hasVideo360 = false
-        configure(player: player360, file: "video360.mp4")
+        // Sans .insv embarqués, le lecteur 360° charge video360.mp4 ; sinon validateVideo360 prépare les .insv.
+        if InsvVideo360.files(in: bundle.url).isEmpty {
+            configure(player: player360, file: "video360.mp4")
+        } else {
+            player360.replaceCurrentItem(with: nil)
+        }
         frontPlayer.isMuted = isAudioMuted
         backPlayer.isMuted = true
         player360.isMuted = true
         loadVideoSynchronization()
         validateVideo360()
         loadCalibration()
+        // Le calage lu dans l'ABV est celui de Gyroflow ; avec l'attitude RaceBox par défaut, on prend le sien.
+        gyroflowMountingPitch = mountingPitch
+        if activeAttitudeSource == .racebox { mountingPitch = raceboxMountingPitch }
         updateLoadFactorExtrema()
         installTimeObserver()
         goToTakeoff()
@@ -1104,13 +1308,36 @@ final class FlightViewModel {
     /// Tant que ce n'est pas confirmé, le switch « Vidéo 360° » reste inactif.
     private func validateVideo360() {
         guard let bundleURL else { return }
+        let generation = loadGeneration
+        // Les .insv d'origine, quand l'ABV les contient, priment sur video360.mp4.
+        let insvFiles = InsvVideo360.files(in: bundleURL)
+        if !insvFiles.isEmpty {
+            player360.replaceCurrentItem(with: nil)
+            Task {
+                let item = await InsvVideo360.makePlayerItem(from: insvFiles)
+                guard generation == loadGeneration else { return }
+                if let item {
+                    player360.replaceCurrentItem(with: item)
+                    hasVideo360 = true
+                    if isVideo360EnabledByDefault { setVideo360Enabled(true) }
+                } else {
+                    // .insv inexploitables : on retombe sur video360.mp4.
+                    validateVideo360File(generation: generation)
+                }
+            }
+            return
+        }
+        validateVideo360File(generation: generation)
+    }
+
+    private func validateVideo360File(generation: Int) {
+        guard let bundleURL else { return }
         let url = bundleURL.appendingPathComponent("video360.mp4")
         guard FileManager.default.fileExists(atPath: url.path) else {
             player360.replaceCurrentItem(with: nil)
             return
         }
         let asset = AVURLAsset(url: url)
-        let generation = loadGeneration
         Task {
             var isValid = false
             if let track = try? await asset.loadTracks(withMediaType: .video).first,
@@ -1154,6 +1381,11 @@ final class FlightViewModel {
         if let value = try? String(contentsOf: pitchURL, encoding: .utf8),
            let pitch = Double(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
             mountingPitch = pitch
+            gyroflowMountingPitch = pitch
+        }
+        if let value = try? String(contentsOf: bundleURL.appendingPathComponent("mounting_pitch_racebox.txt"), encoding: .utf8),
+           let pitch = Double(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            raceboxMountingPitch = pitch
         }
     }
 
@@ -1195,8 +1427,9 @@ final class FlightViewModel {
                 atomically: true,
                 encoding: .utf8
             )
+            let fileName = activeAttitudeSource == .racebox ? "mounting_pitch_racebox.txt" : "mounting_pitch.txt"
             try String(mountingPitch).write(
-                to: bundleURL.appendingPathComponent("mounting_pitch.txt"),
+                to: bundleURL.appendingPathComponent(fileName),
                 atomically: true,
                 encoding: .utf8
             )

@@ -11,7 +11,7 @@ private typealias PlatformViewRepresentable = NSViewRepresentable
 private typealias PlatformPanRecognizer = NSPanGestureRecognizer
 private typealias PlatformGestureDelegate = NSGestureRecognizerDelegate
 
-/// SCNView qui transmet la molette au coordinator quand il la veut (zoom pendant le glisser).
+/// SCNView qui transmet la molette au coordinator (zoom / dézoom).
 private final class ChaseSCNView: SCNView {
     var onScroll: ((Float) -> Bool)?
 
@@ -168,6 +168,8 @@ struct ChaseCam3DOptions: Equatable {
     var showsFullPath = false
     var showsSatellite = true
     var smoothsGPS = true
+    /// Cadenas : l'angle choisi à la souris est conservé au relâchement (sinon la caméra revient au cadrage).
+    var locksOrbit = false
 }
 
 /// Deuxième chase cam : l'avion STL (attitude, cap absolu, traînée) évolue à sa position GPS 3D
@@ -187,6 +189,7 @@ struct ChaseCam3DView: View {
     @State private var showsFullPath = false
     @State private var showsSatellite = true
     @State private var smoothsGPS = true
+    @State private var locksOrbit = false
     #if os(macOS)
     @State private var recorder = ScreenRecorder()
     @State private var hostWindow: NSWindow?
@@ -204,6 +207,7 @@ struct ChaseCam3DView: View {
             showsFullPath: isInset ? insetOptions.showsFullPath : showsFullPath,
             showsSatellite: isInset ? insetOptions.showsSatellite : showsSatellite,
             smoothsGPS: isInset ? insetOptions.smoothsGPS : smoothsGPS,
+            locksOrbit: isInset ? insetOptions.locksOrbit : locksOrbit,
             isInset: isInset,
             loadsDetailTiles: !isInset || loadsDetailTiles,
             isInteractive: !isInset || isInteractive,
@@ -268,6 +272,9 @@ struct ChaseCam3DView: View {
                 .toggleStyle(.switch)
                 .fixedSize()
             Toggle("GPS Smoothing", isOn: $smoothsGPS)
+                .toggleStyle(.switch)
+                .fixedSize()
+            Toggle("Verrouiller l'angle", isOn: $locksOrbit)
                 .toggleStyle(.switch)
                 .fixedSize()
             #if os(macOS)
@@ -381,6 +388,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
     let showsFullPath: Bool
     let showsSatellite: Bool
     let smoothsGPS: Bool
+    let locksOrbit: Bool
     let isInset: Bool
     let loadsDetailTiles: Bool
     let isInteractive: Bool
@@ -464,6 +472,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             showsFullPath: showsFullPath,
             showsSatellite: showsSatellite,
             smoothsGPS: smoothsGPS,
+            locksOrbit: locksOrbit,
             isInset: isInset,
             loadsDetailTiles: loadsDetailTiles,
             isPlaying: isPlaying
@@ -575,12 +584,13 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
         /// Zoom manuel (logarithme du facteur de distance), résorbé comme la déviation.
         private var orbitZoom: Float = 0
         private var isPinching = false
+        /// Cadenas actif : la déviation manuelle n'est plus résorbée au relâchement.
+        private var locksOrbit = false
 
-        /// Molette : zoome seulement pendant que le bouton est enfoncé. Renvoie `true` si l'événement est consommé.
+        /// Molette : zoome / dézoome. Renvoie `true` si l'événement est consommé.
         func handleScroll(_ delta: Float) -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            guard isDragging else { return false }
             orbitZoom = max(-1.2, min(1.5, orbitZoom - delta))
             idleFrames = 0
             DispatchQueue.main.async { [weak self] in self?.sceneView?.isPlaying = true }
@@ -680,6 +690,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             showsFullPath: Bool,
             showsSatellite: Bool,
             smoothsGPS: Bool,
+            locksOrbit: Bool,
             isInset: Bool,
             loadsDetailTiles: Bool,
             isPlaying: Bool
@@ -691,12 +702,15 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             self.isPlaybackActive = isPlaying
             idleFrames = 0
             self.showsSatellite = showsSatellite
+            self.locksOrbit = locksOrbit
             let smoothingChanged = self.smoothsGPS != smoothsGPS
             self.smoothsGPS = smoothsGPS
             self.mountingPitch = mountingPitch
             self.isInverted = isInverted
             if self.preset != preset {
                 self.preset = preset
+                // Nouveau cadrage : retour au zoom par défaut.
+                orbitZoom = 0
                 needsCameraSnap = true
             }
             self.player = player
@@ -1369,15 +1383,13 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
                 let magnitude = simd_length(inertia)
                 if magnitude > limit { inertia *= limit / magnitude }
             }
-            if !isDragging && !isPinching {
+            if !isDragging && !isPinching && !locksOrbit {
                 let decay = exp(-deltaTime / 0.7)
                 orbitYaw *= decay
                 orbitPitch *= decay
-                orbitZoom *= decay
-                if abs(orbitYaw) < 0.001 && abs(orbitPitch) < 0.001 && abs(orbitZoom) < 0.001 {
+                if abs(orbitYaw) < 0.001 && abs(orbitPitch) < 0.001 {
                     orbitYaw = 0
                     orbitPitch = 0
-                    orbitZoom = 0
                 }
             }
             distance *= exp(orbitZoom)

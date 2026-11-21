@@ -14,7 +14,9 @@ struct ABVCreatorView: View {
     @AppStorage(ABVAccelerationSource.storageKey) private var accelerationSource = ABVAccelerationSource.gyroflow
     @AppStorage(ABVHighResolution.storageKey) private var highResolution = false
     @AppStorage(ABVExport360.storageKey) private var export360 = false
+    @AppStorage(ABVIncludeInsv.storageKey) private var includeInsv = false
     @AppStorage(ABVGPSSatellites.storageKey) private var gpsSatellites = true
+    @AppStorage(ABVFGPXOptions.primaryGPSKey) private var fgpxPrimaryGPS = false
     @State private var gyroflowTestResult: (succeeded: Bool, message: String)?
     @AppStorage(ABVGyroflowBinary.storageKey) private var gyroflowCustomPath = ""
 
@@ -80,7 +82,7 @@ struct ABVCreatorView: View {
                 ContentUnavailableView {
                     Label("Déposez les fichiers ici", systemImage: "arrow.down.doc")
                 } description: {
-                    Text("1 ou 2 fichiers .insv et un fichier GPS .gpx ou GNS3000 .txt (ou les deux)")
+                    Text("1 ou 2 fichiers .insv et un fichier GPS .gpx ou GNS3000 .txt (ou les deux), plus un export .fgpx en option")
                 } actions: {
                     Button("Choisir les fichiers") {
                         isImporterPresented = true
@@ -132,9 +134,9 @@ struct ABVCreatorView: View {
                 satisfied: model.sources.contains { $0.kind == .gpx || $0.kind == .nmea }
             )
             requirement(
-                title: "iPhone",
-                detail: "sensorlog.csv (optionnel)",
-                satisfied: model.sources.contains { $0.kind == .sensorLog },
+                title: "RaceBox Mini S",
+                detail: "fichier .fgpx (optionnel)",
+                satisfied: model.sources.contains { $0.kind == .fgpx },
                 optional: true
             )
         }
@@ -275,44 +277,55 @@ struct ABVCreatorView: View {
             toolStatusRow
             gyroflowBinaryRow
 
-            HStack(spacing: 12) {
-                Toggle("Aperçu (1 min de vidéo)", isOn: $model.isPreview)
-                if model.isPreview {
-                    Stepper(value: $model.previewOffsetMinutes, in: 0...600) {
-                        Text("à partir de t0 + \(model.previewOffsetMinutes) min")
-                            .monospacedDigit()
+            // Options réparties sur plusieurs colonnes (le nombre s'adapte à la largeur de la fenêtre).
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 300), alignment: .leading)],
+                alignment: .leading,
+                spacing: 12
+            ) {
+                HStack(spacing: 12) {
+                    Toggle("Aperçu (1 min de vidéo)", isOn: $model.isPreview)
+                    if model.isPreview {
+                        Stepper(value: $model.previewOffsetMinutes, in: 0...600) {
+                            Text("à partir de t0 + \(model.previewOffsetMinutes) min")
+                                .monospacedDigit()
+                        }
                     }
                 }
-                Spacer()
-            }
-            .disabled(model.state == .running)
 
-            if model.hasX6Camera {
-                Toggle("Haute résolution", isOn: $highResolution)
-                    .help("Vidéo X6 : génère la projection à plus haute résolution avant le recadrage pour une image plus nette. La conversion est nettement plus lente.")
-                    .disabled(model.state == .running)
-            }
-
-            Toggle("Export vidéo 360°", isOn: $export360)
-                .help("Génère en plus video360.mp4 (équirectangulaire 3840×1920, sans son) dans le fichier ABV, pour l'incruster plus tard dans l'app et y orienter la caméra. Allonge la conversion.")
-                .disabled(model.state == .running)
-
-            Toggle("Nombre de satellites GPS", isOn: $gpsSatellites)
-                .help("Importe le nombre de satellites quand le journal GPS le renseigne et l'ajoute (colonne gps_sats) à merged_data.csv, pour l'afficher dans l'encart de statistiques.")
-                .disabled(model.state == .running)
-
-            HStack(spacing: 12) {
-                Text("Accélérations")
-                Picker("Accélérations", selection: $accelerationSource) {
-                    ForEach(ABVAccelerationSource.allCases) { source in
-                        Text(source.displayName).tag(source)
-                    }
+                if model.hasX6Camera {
+                    Toggle("Haute résolution", isOn: $highResolution)
+                        .help("Vidéo X6 : génère la projection à plus haute résolution avant le recadrage pour une image plus nette. La conversion est nettement plus lente.")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .help("Outil qui extrait les accélérations : gyro2bb (accSmooth) ou Gyroflow (export de tous les échantillons IMU, en m/s²).")
-                Spacer()
+
+                Toggle("Export vidéo 360°", isOn: $export360)
+                    .help("Génère en plus video360.mp4 (équirectangulaire 3840×1920, sans son) dans le fichier ABV, pour l'incruster plus tard dans l'app et y orienter la caméra. Allonge la conversion.")
+
+                Toggle("Inclure les .insv", isOn: $includeInsv)
+                    .help("Copie les fichiers .insv d'origine dans l'ABV (sous-dossier insv). Le viewer en tire directement la vue 360° (double fisheye), sans export équirectangulaire : le fichier ABV grossit de la taille des .insv.")
+
+                Toggle("Nombre de satellites GPS", isOn: $gpsSatellites)
+                    .help("Importe le nombre de satellites quand le journal GPS le renseigne et l'ajoute (colonne gps_sats) à merged_data.csv, pour l'afficher dans l'encart de statistiques.")
+
+                // Sans GPX ni GNS3000, le RaceBox est de toute façon le GPS principal : l'option n'a de sens qu'avec les deux.
+                if model.sources.contains(where: { $0.kind == .fgpx })
+                    && model.sources.contains(where: { $0.kind == .gpx || $0.kind == .nmea }) {
+                    Toggle("RaceBox Mini S comme GPS principal", isOn: $fgpxPrimaryGPS)
+                        .help("Le GPS du fichier .fgpx devient le GPS principal (colonnes gps_*) ; l'ancien GPS principal passe en GPS3.")
+                }
+
+                HStack(spacing: 12) {
+                    Text("Accélérations")
+                    Picker("Accélérations", selection: $accelerationSource) {
+                        ForEach(ABVAccelerationSource.allCases) { source in
+                            Text(source.displayName).tag(source)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .help("Outil qui extrait les accélérations : gyro2bb (accSmooth) ou Gyroflow (export de tous les échantillons IMU, en m/s²).")
+                }
             }
             .disabled(model.state == .running)
 
@@ -503,6 +516,7 @@ struct ABVCreatorView: View {
         }
         // Un fichier de favoris existant peut être conservé (sauf en aperçu, qui ne produit pas de favoris).
         let hasBookmarks = !model.isPreview && model.hasBookmarks(at: finalURL)
+        let hasGPSOffset = model.hasGPSOffset(at: finalURL)
 
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -515,8 +529,10 @@ struct ABVCreatorView: View {
             let choice = alert.runModal()
             guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
             guard let keepBookmarks = askKeepBookmarks(hasBookmarks, name: finalURL.lastPathComponent) else { return }
+            guard let keepGPSOffset = askKeepGPSOffset(hasGPSOffset, name: finalURL.lastPathComponent) else { return }
             model.create(
-                at: url, overwrite: true, keepVideo: choice == .alertFirstButtonReturn, keepBookmarks: keepBookmarks
+                at: url, overwrite: true, keepVideo: choice == .alertFirstButtonReturn,
+                keepBookmarks: keepBookmarks, keepGPSOffset: keepGPSOffset
             )
             return
         }
@@ -526,7 +542,8 @@ struct ABVCreatorView: View {
         alert.addButton(withTitle: "Annuler")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         guard let keepBookmarks = askKeepBookmarks(hasBookmarks, name: finalURL.lastPathComponent) else { return }
-        model.create(at: url, overwrite: true, keepBookmarks: keepBookmarks)
+        guard let keepGPSOffset = askKeepGPSOffset(hasGPSOffset, name: finalURL.lastPathComponent) else { return }
+        model.create(at: url, overwrite: true, keepBookmarks: keepBookmarks, keepGPSOffset: keepGPSOffset)
     }
 
     /// Propose de conserver les favoris existants. Renvoie nil si l'utilisateur annule.
@@ -546,12 +563,29 @@ struct ABVCreatorView: View {
         }
     }
 
+    /// Propose de conserver l'avance GPS existante. Renvoie nil si l'utilisateur annule.
+    private func askKeepGPSOffset(_ hasGPSOffset: Bool, name: String) -> Bool? {
+        guard hasGPSOffset else { return false }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Le fichier « \(name) » contient une avance GPS."
+        alert.informativeText = "Voulez-vous conserver l'avance GPS existante (gps_offset.txt) ou la réinitialiser ?"
+        alert.addButton(withTitle: "Garder l'avance GPS")
+        alert.addButton(withTitle: "Réinitialiser")
+        alert.addButton(withTitle: "Annuler")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return true
+        case .alertSecondButtonReturn: return false
+        default: return nil
+        }
+    }
+
     private func icon(for kind: ABVSourceFile.Kind) -> String {
         switch kind {
         case .insta360: "video.fill"
         case .gpx: "map.fill"
         case .nmea: "location.fill"
-        case .sensorLog: "iphone.gen3"
+        case .fgpx: "scope"
         case .unsupported: "questionmark.diamond"
         }
     }

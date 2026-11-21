@@ -11,6 +11,46 @@ import UIKit
 private typealias PlatformViewRepresentable = UIViewRepresentable
 #endif
 
+/// Mode de projection de la vidéo 360°. Les modes « fisheye » et « petite planète » éloignent la
+/// caméra du centre de la sphère (projection stéréographique quand elle touche la paroi) ; le mode
+/// à plat affiche l'image équirectangulaire brute.
+enum Video360Projection: String, CaseIterable, Identifiable {
+    case standard
+    case fisheye
+    case littlePlanet
+    case flat
+
+    static let storageKey = "video360Projection"
+
+    var id: String { rawValue }
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .standard: "Standard (rectiligne)"
+        case .fisheye: "Fisheye"
+        case .littlePlanet: "Petite planète"
+        case .flat: "Équirectangulaire à plat"
+        }
+    }
+
+    /// Recul de la caméra par rapport au centre de la sphère (rayon 10).
+    var cameraOffset: CGFloat {
+        switch self {
+        case .standard, .flat: 0
+        case .fisheye: 5
+        case .littlePlanet: 9.3
+        }
+    }
+
+    var defaultFieldOfView: CGFloat {
+        switch self {
+        case .standard, .flat: 100
+        case .fisheye: 110
+        case .littlePlanet: 120
+        }
+    }
+}
+
 /// Lecture de `video360.mp4` (équirectangulaire) projetée sur l'intérieur d'une sphère SceneKit.
 /// Glisser oriente la caméra ; molette, pincement ou trackpad règlent le champ de vision ;
 /// double-clic (double-tap) revient à la vue initiale.
@@ -22,6 +62,7 @@ struct Video360View: PlatformViewRepresentable {
     var dynamicOffset: Video360Offset = .zero
     /// Orientation imposée par un preset : appliquée chaque fois que `revision` change.
     var yawPreset: Video360YawPreset?
+    var projection: Video360Projection = .fisheye
     /// Appelé quand le champ de vision change (molette, pincement, réinitialisation).
     var onFieldOfViewChange: (CGFloat) -> Void = { _ in }
 
@@ -40,6 +81,7 @@ struct Video360View: PlatformViewRepresentable {
     func updateNSView(_ view: SCNView, context: Context) {
         context.coordinator.onFieldOfViewChange = onFieldOfViewChange
         context.coordinator.apply(yawPreset)
+        context.coordinator.setProjection(projection)
         context.coordinator.setPlayer(player)
         context.coordinator.setDynamicOffset(dynamicOffset)
     }
@@ -54,6 +96,7 @@ struct Video360View: PlatformViewRepresentable {
     func updateUIView(_ view: SCNView, context: Context) {
         context.coordinator.onFieldOfViewChange = onFieldOfViewChange
         context.coordinator.apply(yawPreset)
+        context.coordinator.setProjection(projection)
         context.coordinator.setPlayer(player)
         context.coordinator.setDynamicOffset(dynamicOffset)
     }
@@ -72,13 +115,14 @@ struct Video360View: PlatformViewRepresentable {
         view.rendersContinuously = true
         view.isPlaying = true
         context.coordinator.onFieldOfViewChange = onFieldOfViewChange
+        context.coordinator.setProjection(projection)
         context.coordinator.setPlayer(player)
         context.coordinator.setDynamicOffset(dynamicOffset)
     }
 
     @MainActor
     final class Coordinator: NSObject {
-        static let defaultFieldOfView: CGFloat = 100
+        static let defaultFieldOfView: CGFloat = Video360Projection.standard.defaultFieldOfView
         private static let fieldOfViewRange: ClosedRange<CGFloat> = 25...120
 
         let scene = SCNScene()
@@ -87,6 +131,10 @@ struct Video360View: PlatformViewRepresentable {
         /// Porte le décalage dynamique, séparé de l'orientation manuelle pour pouvoir l'animer seul.
         private let dynamicNode = SCNNode()
         private let sphereMaterial = SCNMaterial()
+        private let flatMaterial = SCNMaterial()
+        private let sphereNode = SCNNode()
+        private let flatNode = SCNNode()
+        private var projection = Video360Projection.standard
         private weak var player: AVPlayer?
         weak var view: SCNView?
         private var textureFeeder: Video360TextureFeeder?
@@ -119,7 +167,18 @@ struct Video360View: PlatformViewRepresentable {
             sphereMaterial.diffuse.wrapS = .repeat
             sphereMaterial.diffuse.contentsTransform = SCNMatrix4MakeScale(-1, 1, 1)
             sphere.firstMaterial = sphereMaterial
-            scene.rootNode.addChildNode(SCNNode(geometry: sphere))
+            sphereNode.geometry = sphere
+            scene.rootNode.addChildNode(sphereNode)
+
+            // Mode à plat : plan 2:1 vu de face par une caméra orthographique (non retourné).
+            flatMaterial.lightingModel = .constant
+            flatMaterial.isDoubleSided = true
+            let plane = SCNPlane(width: 20, height: 10)
+            plane.firstMaterial = flatMaterial
+            flatNode.geometry = plane
+            flatNode.position = SCNVector3(0, 0, -20)
+            flatNode.isHidden = true
+            cameraNode.addChildNode(flatNode)
 
             let camera = SCNCamera()
             camera.zNear = 0.1
@@ -131,7 +190,7 @@ struct Video360View: PlatformViewRepresentable {
             yawNode.addChildNode(dynamicNode)
             scene.rootNode.addChildNode(yawNode)
             applyOrientation()
-            textureFeeder = Video360TextureFeeder(material: sphereMaterial, dynamicNode: dynamicNode)
+            textureFeeder = Video360TextureFeeder(materials: [sphereMaterial, flatMaterial], dynamicNode: dynamicNode)
         }
 
         func setPlayer(_ player: AVPlayer) {
@@ -154,6 +213,7 @@ struct Video360View: PlatformViewRepresentable {
         /// Déplacement du pointeur en points ; le nombre de degrés par point suit le champ de vision
         /// pour que l'image reste « sous le doigt » quel que soit le zoom.
         func rotate(byX deltaX: CGFloat, y deltaY: CGFloat, viewHeight: CGFloat) {
+            guard projection != .flat else { return }
             let degreesPerPoint = fieldOfView / max(viewHeight, 1)
             yaw += deltaX * degreesPerPoint
             pitch = min(89, max(-89, pitch + deltaY * degreesPerPoint))
@@ -168,7 +228,31 @@ struct Video360View: PlatformViewRepresentable {
             textureFeeder?.setTarget(offset)
         }
 
+        func setProjection(_ newProjection: Video360Projection) {
+            guard newProjection != projection else { return }
+            projection = newProjection
+            let isFlat = newProjection == .flat
+            sphereNode.isHidden = isFlat
+            flatNode.isHidden = !isFlat
+            guard let camera = cameraNode.camera else { return }
+            camera.usesOrthographicProjection = isFlat
+            camera.projectionDirection = .horizontal
+            // Largeur visible de 20 unités (demi-largeur 10) : l'image 2:1 tient toujours en largeur.
+            camera.orthographicScale = 10
+            // Le pivot recule la caméra le long de sa propre direction de visée, tangage compris.
+            cameraNode.pivot = SCNMatrix4MakeTranslation(0, 0, .init(-newProjection.cameraOffset))
+            if isFlat {
+                yaw = initialYaw
+                pitch = 0
+                applyOrientation()
+            } else {
+                setFieldOfView(newProjection.defaultFieldOfView)
+            }
+        }
+
         func setFieldOfView(_ value: CGFloat) {
+            // Le mode à plat n'a pas de champ de vision : molette et pincement sont sans effet.
+            guard projection != .flat else { return }
             fieldOfView = min(Self.fieldOfViewRange.upperBound, max(Self.fieldOfViewRange.lowerBound, value))
             cameraNode.camera?.fieldOfView = fieldOfView
             onFieldOfViewChange(fieldOfView)
@@ -181,7 +265,7 @@ struct Video360View: PlatformViewRepresentable {
                 // Retour à l'orientation par défaut de la caméra 360° (angle équivalent le plus proche).
                 yaw = initialYaw + 360 * ((yaw - initialYaw) / 360).rounded()
                 pitch = 0
-                setFieldOfView(Self.defaultFieldOfView)
+                setFieldOfView(projection.defaultFieldOfView)
                 SCNTransaction.begin()
                 SCNTransaction.animationDuration = 0.4
                 SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
@@ -202,7 +286,7 @@ struct Video360View: PlatformViewRepresentable {
         func reset() {
             yaw = initialYaw
             pitch = 0
-            setFieldOfView(Self.defaultFieldOfView)
+            setFieldOfView(projection.defaultFieldOfView)
             applyOrientation()
         }
 
@@ -243,10 +327,86 @@ struct Video360View: PlatformViewRepresentable {
     }
 }
 
+/// Source d'images partagée par toutes les vues 360° d'un même lecteur : un seul
+/// `AVPlayerItemVideoOutput`, donc une seule copie de buffer par image même quand deux vues
+/// (avant / arrière) affichent la même vidéo.
+private final class Video360FrameSource: @unchecked Sendable {
+    private static let sources = NSMapTable<AVPlayer, Video360FrameSource>.weakToWeakObjects()
+    private static let registryLock = NSLock()
+
+    static func shared(for player: AVPlayer) -> Video360FrameSource {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        if let source = sources.object(forKey: player) { return source }
+        let source = Video360FrameSource(player: player)
+        sources.setObject(source, forKey: player)
+        return source
+    }
+
+    private let lock = NSLock()
+    private var output: AVPlayerItemVideoOutput?
+    private var attachedItem: AVPlayerItem?
+    private var itemObservation: NSKeyValueObservation?
+    private var latestBuffer: CVPixelBuffer?
+    private var dualFisheye = false
+
+    /// Vrai quand les images sont deux fisheyes côte à côte (lecture directe des .insv).
+    var isDualFisheye: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return dualFisheye
+    }
+
+    private init(player: AVPlayer) {
+        // Le lecteur 360° change d'élément à chaque ouverture de vol.
+        itemObservation = player.observe(\.currentItem, options: [.initial, .new]) { [weak self] player, _ in
+            self?.attach(to: player.currentItem)
+        }
+    }
+
+    deinit {
+        attach(to: nil)
+    }
+
+    private func attach(to item: AVPlayerItem?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard item !== attachedItem else { return }
+        if let attachedItem, let output {
+            attachedItem.remove(output)
+        }
+        attachedItem = item
+        dualFisheye = item is Video360DualFisheyeItem
+        output = nil
+        latestBuffer = nil
+        guard let item else { return }
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ])
+        item.add(output)
+        self.output = output
+    }
+
+    /// Dernière image décodée : la première vue qui l'interroge la copie, les suivantes la réutilisent.
+    func currentBuffer() -> CVPixelBuffer? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let output else { return nil }
+        let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
+        if output.hasNewPixelBuffer(forItemTime: itemTime),
+           let buffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
+            latestBuffer = buffer
+        }
+        return latestBuffer
+    }
+}
+
 /// Alimente la sphère en images : chaque rendu SceneKit récupère la dernière image décodée
-/// (`AVPlayerItemVideoOutput`, BGRA compatible Metal) et l'expose comme texture Metal sans copie.
+/// (BGRA compatible Metal) et l'expose comme texture Metal sans copie.
 private final class Video360TextureFeeder: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
-    private let material: SCNMaterial
+    private let materials: [SCNMaterial]
     private let dynamicNode: SCNNode
     private let lock = NSLock()
     /// Décalage visé (écrit par le fil principal) et décalage affiché, lissé image par image.
@@ -255,24 +415,25 @@ private final class Video360TextureFeeder: NSObject, SCNSceneRendererDelegate, @
     private var lastUpdateTime: TimeInterval?
     /// Constante de temps du lissage : absorbe les à-coups à 15 Hz sans donner une impression de retard.
     private let smoothingTime = 0.18
-    private var output: AVPlayerItemVideoOutput?
-    private var attachedItem: AVPlayerItem?
-    private var itemObservation: NSKeyValueObservation?
+    private var source: Video360FrameSource?
     private var textureCache: CVMetalTextureCache?
+    /// Image déjà transformée en texture : évite de la recréer quand la vidéo n'a pas avancé.
+    private var lastTexturedBuffer: CVPixelBuffer?
     /// Les dernières textures restent référencées : le GPU peut encore lire l'image précédente.
     private var recentTextures: [CVMetalTexture] = []
+    private var fisheyeConverter: DualFisheyeConverter?
 
-    init(material: SCNMaterial, dynamicNode: SCNNode) {
-        self.material = material
+    init(materials: [SCNMaterial], dynamicNode: SCNNode) {
+        self.materials = materials
         self.dynamicNode = dynamicNode
         super.init()
     }
 
     func setPlayer(_ player: AVPlayer) {
-        // Le lecteur 360° change d'élément à chaque ouverture de vol.
-        itemObservation = player.observe(\.currentItem, options: [.initial, .new]) { [weak self] player, _ in
-            self?.attach(to: player.currentItem)
-        }
+        lock.lock()
+        source = Video360FrameSource.shared(for: player)
+        lastTexturedBuffer = nil
+        lock.unlock()
     }
 
     func setTarget(_ offset: Video360Offset) {
@@ -301,38 +462,12 @@ private final class Video360TextureFeeder: NSObject, SCNSceneRendererDelegate, @
         )
     }
 
-    deinit {
-        attach(to: nil)
-    }
-
-    private func attach(to item: AVPlayerItem?) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard item !== attachedItem else { return }
-        if let attachedItem, let output {
-            attachedItem.remove(output)
-        }
-        attachedItem = item
-        output = nil
-        guard let item else { return }
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferMetalCompatibilityKey as String: true,
-            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
-        ])
-        item.add(output)
-        self.output = output
-    }
-
     func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
         smoothDynamicOffset(at: time)
         lock.lock()
-        let output = output
+        let source = source
         lock.unlock()
-        guard let output else { return }
-        let itemTime = output.itemTime(forHostTime: CACurrentMediaTime())
-        guard output.hasNewPixelBuffer(forItemTime: itemTime),
-              let buffer = output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil),
+        guard let buffer = source?.currentBuffer(), buffer != lastTexturedBuffer,
               let device = renderer.device else { return }
 
         if textureCache == nil {
@@ -345,9 +480,24 @@ private final class Video360TextureFeeder: NSObject, SCNSceneRendererDelegate, @
             CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &cvTexture
         )
         guard status == kCVReturnSuccess, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture) else { return }
+        lastTexturedBuffer = buffer
         recentTextures.append(cvTexture)
-        if recentTextures.count > 3 { recentTextures.removeFirst() }
-        material.diffuse.contents = texture
+        if recentTextures.count > 6 { recentTextures.removeFirst() }
+        var shown = texture
+        if source?.isDualFisheye == true {
+            // .insv : double fisheye converti en équirectangulaire sur le GPU (lecture brute, sans décodage sRGB).
+            if fisheyeConverter == nil { fisheyeConverter = DualFisheyeConverter(device: device) }
+            guard let fisheyeConverter, let queue = renderer.commandQueue else { return }
+            var rawTexture: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, textureCache, buffer, nil, .bgra8Unorm,
+                CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 0, &rawTexture
+            ) == kCVReturnSuccess, let rawTexture, let raw = CVMetalTextureGetTexture(rawTexture) else { return }
+            recentTextures.append(rawTexture)
+            fisheyeConverter.encode(source: raw, on: queue)
+            shown = fisheyeConverter.output
+        }
+        for material in materials { material.diffuse.contents = shown }
     }
 }
 
@@ -379,6 +529,15 @@ struct Video360DirectionPad: View {
     var showsDirections = true
     let onSelect: (Video360Direction) -> Void
 
+    /// Côté des boutons : 44 pt sur iPad (cible tactile minimale), compact à la souris.
+    private var buttonSide: CGFloat {
+        #if os(iOS)
+        44
+        #else
+        16
+        #endif
+    }
+
     var body: some View {
         if showsDirections {
             fullPad
@@ -397,7 +556,8 @@ struct Video360DirectionPad: View {
             onSelect(.center)
         } label: {
             Image(systemName: "scope")
-                .frame(width: 22, height: 22)
+                .frame(width: max(22, buttonSide), height: max(22, buttonSide))
+                .contentShape(Rectangle())
         }
         .help("Recentrer sur l'orientation par défaut de la caméra 360°")
     }
@@ -419,7 +579,11 @@ struct Video360DirectionPad: View {
             }
         }
         .buttonStyle(.plain)
+        #if os(iOS)
+        .font(.title3.weight(.semibold))
+        #else
         .font(.caption.weight(.semibold))
+        #endif
         .foregroundStyle(.white)
         .padding(6)
         .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
@@ -429,7 +593,8 @@ struct Video360DirectionPad: View {
     private func button(_ title: LocalizedStringKey, symbol: String, _ direction: Video360Direction, help: LocalizedStringKey) -> some View {
         Button { onSelect(direction) } label: {
             Image(systemName: symbol)
-                .frame(width: 16, height: 16)
+                .frame(width: buttonSide, height: buttonSide)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel(title)
         .help(help)

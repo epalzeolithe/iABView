@@ -9,7 +9,8 @@ struct ABVSourceFile: Identifiable, Equatable, Sendable {
         case insta360 = "Insta360"
         case gpx = "GPX"
         case nmea = "GNS3000"
-        case sensorLog = "iPhone"
+        /// Export de RaceBoxStudio (GPS, attitude, accélérations et gyro fusionnés) : source GPS3.
+        case fgpx = "RaceBox Mini S"
         case unsupported = "Non reconnu"
     }
 
@@ -24,10 +25,10 @@ struct ABVSourceFile: Identifiable, Equatable, Sendable {
             kind = .insta360
         } else if url.pathExtension.lowercased() == "gpx" {
             kind = .gpx
+        } else if url.pathExtension.lowercased() == "fgpx" {
+            kind = .fgpx
         } else if url.pathExtension.lowercased() == "txt" || name.hasPrefix("log") {
             kind = .nmea
-        } else if url.pathExtension.lowercased() == "csv" && name.contains("sensorlog") {
-            kind = .sensorLog
         } else {
             kind = .unsupported
         }
@@ -301,6 +302,17 @@ enum ABVExport360 {
     }
 }
 
+/// Option « Inclure les .insv » : copie les fichiers d'origine dans le sous-dossier `insv` de l'ABV,
+/// pour que le viewer en tire directement la vue 360° (double fisheye) sans export équirectangulaire.
+enum ABVIncludeInsv {
+    static let storageKey = "ABVCreator.includeInsv"
+    static let folderName = InsvVideo360.folderName
+
+    static var stored: Bool {
+        UserDefaults.standard.bool(forKey: storageKey)
+    }
+}
+
 /// Option « Nombre de satellites » : ajoute la colonne `gps_sats` à merged_data.csv quand le journal GPS
 /// la renseigne (activée par défaut).
 enum ABVGPSSatellites {
@@ -308,6 +320,18 @@ enum ABVGPSSatellites {
 
     static var stored: Bool {
         UserDefaults.standard.object(forKey: storageKey) as? Bool ?? true
+    }
+}
+
+/// Options liées à la source GPS3 (`.fgpx` de RaceBoxStudio).
+enum ABVFGPXOptions {
+    static let primaryGPSKey = "ABVCreator.fgpxPrimaryGPS"
+    /// Nom du fichier source copié dans l'ABV.
+    static let bundledFileName = "flight.fgpx"
+
+    /// Le GPS3 devient le GPS principal ; l'ancien GPS principal passe en GPS3.
+    static var usesAsPrimaryGPS: Bool {
+        UserDefaults.standard.bool(forKey: primaryGPSKey)
     }
 }
 
@@ -513,7 +537,7 @@ final class ABVCreatorModel {
     var canCreate: Bool {
         state != .running
             && (1...2).contains(sources.filter { $0.kind == .insta360 }.count)
-            && sources.contains { $0.kind == .gpx || $0.kind == .nmea }
+            && sources.contains { $0.kind == .gpx || $0.kind == .nmea || $0.kind == .fgpx }
     }
 
     var suggestedName: String {
@@ -666,7 +690,15 @@ final class ABVCreatorModel {
         FileManager.default.fileExists(atPath: url.appendingPathComponent(ABVCreatorPipeline.bookmarkFileName).path)
     }
 
-    func create(at destination: URL, overwrite: Bool = false, keepVideo: Bool = false, keepBookmarks: Bool = false) {
+    /// Vrai si le paquet de destination contient déjà une avance GPS (gps_offset.txt).
+    func hasGPSOffset(at url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.appendingPathComponent(ABVCreatorPipeline.gpsOffsetFileName).path)
+    }
+
+    func create(
+        at destination: URL, overwrite: Bool = false, keepVideo: Bool = false,
+        keepBookmarks: Bool = false, keepGPSOffset: Bool = false
+    ) {
         guard canCreate else { return }
         state = .running
         isPaused = false
@@ -688,8 +720,10 @@ final class ABVCreatorModel {
         let integrationMethod = ABVIntegrationMethod.gyroflowDefault
         let highResolution = ABVHighResolution.stored && hasX6Camera
         let export360 = ABVExport360.stored
+        let includeInsv = ABVIncludeInsv.stored
         let includeSatellites = ABVGPSSatellites.stored
         let rawGyro = ABVRawGyro.stored
+        let fgpxPrimaryGPS = ABVFGPXOptions.usesAsPrimaryGPS
         let previewOffset: TimeInterval? = isPreview ? Double(max(0, previewOffsetMinutes)) * 60 : nil
         saveLastSession()
         let token = ABVCreatorCancellationToken()
@@ -716,10 +750,12 @@ final class ABVCreatorModel {
                 let result = try await Task.detached(priority: .userInitiated) {
                     try ABVCreatorPipeline.create(
                         sources: selectedSources, destination: destination,
-                        overwrite: overwrite, keepVideo: keepVideo, keepBookmarks: keepBookmarks, previewOffset: previewOffset,
+                        overwrite: overwrite, keepVideo: keepVideo, keepBookmarks: keepBookmarks, keepGPSOffset: keepGPSOffset,
+                        previewOffset: previewOffset,
                         accelerationSource: accelerationSource, integrationMethod: integrationMethod,
-                        highResolution: highResolution, export360: export360,
-                        includeSatellites: includeSatellites, rawGyro: rawGyro, cancellation: token
+                        highResolution: highResolution, export360: export360, includeInsv: includeInsv,
+                        includeSatellites: includeSatellites, rawGyro: rawGyro,
+                        fgpxPrimaryGPS: fgpxPrimaryGPS, cancellation: token
                     ) { update in
                         continuation.yield(update)
                     }
@@ -816,8 +852,7 @@ private enum ABVCreatorPipeline {
     private nonisolated static let videoWeight = 0.5
     private nonisolated static let cameraWeight = 0.35
     private nonisolated static let gpsWeight = 0.03
-    private nonisolated static let phoneWeight = 0.02
-    private nonisolated static let mergeWeight = 0.05
+    private nonisolated static let mergeWeight = 0.07
 
     nonisolated static func create(
         sources: [ABVSourceFile],
@@ -825,13 +860,16 @@ private enum ABVCreatorPipeline {
         overwrite: Bool,
         keepVideo: Bool = false,
         keepBookmarks: Bool = false,
+        keepGPSOffset: Bool = false,
         previewOffset: TimeInterval? = nil,
         accelerationSource: ABVAccelerationSource = .gyroflow,
         integrationMethod: ABVIntegrationMethod = .gyroflowDefault,
         highResolution: Bool = false,
         export360: Bool = false,
+        includeInsv: Bool = false,
         includeSatellites: Bool = true,
         rawGyro: Bool = false,
+        fgpxPrimaryGPS: Bool = false,
         cancellation: ABVCreatorCancellationToken,
         progress: @escaping @Sendable (ABVCreatorProgress) -> Void
     ) throws -> CreationResult {
@@ -854,8 +892,10 @@ private enum ABVCreatorPipeline {
         // Avec un GNS3000 et un GPX, le GNS3000 fournit les données principales et le GPX le second jeu (GPS2).
         let gpsSource = sources.first { $0.kind == .nmea } ?? sources.first { $0.kind == .gpx }
         let secondaryGPSSource = gpsSource?.kind == .nmea ? sources.first { $0.kind == .gpx } : nil
-        guard let gpsSource else {
-            throw ABVCreatorError.invalidSources("Déposez un fichier GPS .gpx ou un journal GNS3000 .txt.")
+        // Le .fgpx (RaceBoxStudio) est la source GPS3 ; seul, il sert de GPS principal.
+        let fgpxSource = sources.first { $0.kind == .fgpx }
+        guard gpsSource != nil || fgpxSource != nil else {
+            throw ABVCreatorError.invalidSources("Déposez un fichier GPS .gpx, un journal GNS3000 .txt ou un export .fgpx.")
         }
 
         let output = destination.pathExtension.lowercased() == "abv"
@@ -866,14 +906,16 @@ private enum ABVCreatorPipeline {
                 throw ABVCreatorError.invalidSources("Le fichier \(output.lastPathComponent) existe déjà.")
             }
             if keepVideo {
-                removeAllExceptVideos(in: output, keepBookmarks: keepBookmarks)
-            } else if keepBookmarks {
-                // Seuls les favoris sont conservés : on les met de côté le temps de recréer le paquet.
-                let bookmarkURL = output.appendingPathComponent(bookmarkFileName)
-                let saved = try? Data(contentsOf: bookmarkURL)
+                removeAllExceptVideos(in: output, keepBookmarks: keepBookmarks, keepGPSOffset: keepGPSOffset)
+            } else if keepBookmarks || keepGPSOffset {
+                // Seuls les favoris et/ou l'avance GPS sont conservés : on les met de côté le temps de recréer le paquet.
+                let names = (keepBookmarks ? [bookmarkFileName] : []) + (keepGPSOffset ? [gpsOffsetFileName] : [])
+                let saved = names.compactMap { name in
+                    (try? Data(contentsOf: output.appendingPathComponent(name))).map { (name, $0) }
+                }
                 try fileManager.removeItem(at: output)
                 try fileManager.createDirectory(at: output, withIntermediateDirectories: true)
-                if let saved { try saved.write(to: bookmarkURL) }
+                for (name, data) in saved { try data.write(to: output.appendingPathComponent(name)) }
             } else {
                 try fileManager.removeItem(at: output)
             }
@@ -886,15 +928,38 @@ private enum ABVCreatorPipeline {
             defer { try? fileManager.removeItem(at: work) }
 
             announce("Copie des fichiers sources…")
+            // Avec « Inclure les .insv », la copie dans l'ABV sert aussi de copie de travail (un seul transfert).
+            let insvFolder = output.appendingPathComponent(ABVIncludeInsv.folderName, isDirectory: true)
+            let bundlesInsv = includeInsv && previewOffset == nil
+            if bundlesInsv { try fileManager.createDirectory(at: insvFolder, withIntermediateDirectories: true) }
             let stagedCameras = try cameras.map { source in
+                if bundlesInsv {
+                    let target = insvFolder.appendingPathComponent(source.url.lastPathComponent)
+                    if !fileManager.fileExists(atPath: target.path) {
+                        try fileManager.copyItem(at: source.url, to: target)
+                    }
+                    return target
+                }
                 // En aperçu, on lit les originaux pour éviter de copier des dizaines de Go.
                 if previewOffset != nil || keepVideo { return source.url }
                 let target = work.appendingPathComponent(source.url.lastPathComponent)
                 try fileManager.copyItem(at: source.url, to: target)
                 return target
             }
-            let stagedGPS = work.appendingPathComponent(gpsSource.url.lastPathComponent)
-            try fileManager.copyItem(at: gpsSource.url, to: stagedGPS)
+            var stagedGPS: URL?
+            if let gpsSource {
+                let target = work.appendingPathComponent(gpsSource.url.lastPathComponent)
+                try fileManager.copyItem(at: gpsSource.url, to: target)
+                stagedGPS = target
+            }
+            // Le .fgpx d'origine est conservé dans l'ABV (et sert de copie de travail).
+            var bundledFGPX: URL?
+            if let fgpxSource {
+                let target = output.appendingPathComponent(ABVFGPXOptions.bundledFileName)
+                if fileManager.fileExists(atPath: target.path) { try fileManager.removeItem(at: target) }
+                try fileManager.copyItem(at: fgpxSource.url, to: target)
+                bundledFGPX = target
+            }
             var stagedGPS2: URL?
             if let secondaryGPSSource {
                 let target = work.appendingPathComponent("gps2_" + secondaryGPSSource.url.lastPathComponent)
@@ -906,6 +971,8 @@ private enum ABVCreatorPipeline {
             var cameraSamples: [CameraSample] = []
             var segmentStart: Date?
             var segmentDurations: [TimeInterval] = []
+            // Date (après recollage) du premier échantillon de chaque fichier caméra.
+            var segmentStartDates: [Date] = []
             var usesX6 = false
             let rawGyroCollector = rawGyro ? ABVRawGyroCollector() : nil
             var rawGyroSamples: [RawGyroSample] = []
@@ -943,6 +1010,7 @@ private enum ABVCreatorPipeline {
                 } else {
                     segmentStart = segment.first?.date
                 }
+                if let firstDate = segment.first?.date { segmentStartDates.append(firstDate) }
                 rawGyroSamples.append(contentsOf: segmentGyro)
                 cameraSamples.append(contentsOf: segment)
                 advance(cameraWeight / Double(stagedCameras.count), message: "Télémétrie extraite : \(camera.lastPathComponent).")
@@ -1049,9 +1117,35 @@ private enum ABVCreatorPipeline {
             advance(videoWeight, message: keepVideo ? "Vidéo conservée." : "Conversion vidéo terminée.")
 
             announce("Chargement des données GPS…")
-            let gps = try loadGPS(from: stagedGPS, flightDate: cameraSamples[0].date)
-            guard !gps.isEmpty else {
-                throw ABVCreatorError.invalidData("Le fichier GPS ne contient aucun point utilisable.")
+            var gps: [GPSSample] = []
+            if let stagedGPS {
+                gps = try loadGPS(from: stagedGPS, flightDate: cameraSamples[0].date)
+                guard !gps.isEmpty else {
+                    throw ABVCreatorError.invalidData("Le fichier GPS ne contient aucun point utilisable.")
+                }
+            }
+            // Source GPS3 : le .fgpx. Avec l'option « GPS principal » (ou sans autre GPS), il prend la place
+            // du GPS principal et l'ancien GPS principal passe en GPS3.
+            var gps3: [GPSSample] = []
+            var fgpx: [FGPXSample] = []
+            var fgpxIsPrimary = false
+            if let bundledFGPX {
+                announce("Chargement des données FGPX…")
+                fgpx = try loadFGPX(from: bundledFGPX)
+                guard !fgpx.isEmpty else {
+                    throw ABVCreatorError.invalidData("Le fichier FGPX ne contient aucun échantillon utilisable.")
+                }
+                let fgpxGPS = gpsSamples(from: fgpx)
+                guard !fgpxGPS.isEmpty else {
+                    throw ABVCreatorError.invalidData("Le fichier FGPX ne contient aucune position utilisable.")
+                }
+                if gps.isEmpty || fgpxPrimaryGPS {
+                    gps3 = gps
+                    gps = fgpxGPS
+                    fgpxIsPrimary = true
+                } else {
+                    gps3 = fgpxGPS
+                }
             }
             var gps2: [GPSSample] = []
             if let stagedGPS2 {
@@ -1062,15 +1156,49 @@ private enum ABVCreatorPipeline {
                 }
             }
             advance(gpsWeight, message: "Données GPS chargées.")
-            let phoneSource = sources.first { $0.kind == .sensorLog }
-            if phoneSource != nil {
-                announce("Chargement des données iPhone…")
-            }
-            let phone = try phoneSource.map { try loadIPhone(from: $0.url) } ?? []
-            advance(phoneWeight)
+            // Attitude et accélérations du .fgpx : colonnes `fgpx_*`, à côté de celles de Gyroflow (`x4_*`) ;
+            // le viewer choisit la source.
+            let fgpxIMU: [FGPXIMUSample?] = fgpx.isEmpty ? [] : fgpxIMUSamples(fgpx, for: cameraSamples)
             announce("Fusion des données…")
-            try writeMergedCSV(camera: cameraSamples, gps: gps, gps2: gps2, phone: phone,
+            try writeMergedCSV(camera: cameraSamples, gps: gps, gps2: gps2, gps3: gps3, fgpxIMU: fgpxIMU, phone: [],
                                     includeSatellites: includeSatellites, to: output)
+            // Avance GPS initiale (le GPS est affiché 2 s plus tôt), modifiable ensuite dans l'app.
+            let gpsOffsetURL = output.appendingPathComponent(gpsOffsetFileName)
+            if !(keepGPSOffset && fileManager.fileExists(atPath: gpsOffsetURL.path)) {
+                var offsetText = "2.0"
+                // Avec le .fgpx, l'avance est mesurée en comparant l'IMU de la caméra à celle du RaceBox.
+                if !fgpxIMU.isEmpty {
+                    announce("Calcul du décalage GPS…")
+                    func unit(_ w: Double, _ x: Double, _ y: Double, _ z: Double) -> simd_quatd? {
+                        let q = simd_quatd(ix: x, iy: y, iz: z, r: w)
+                        let length = simd_length(q.vector) + abs(q.real)
+                        return length.isFinite && length > 1e-6 ? q.normalized : nil
+                    }
+                    // Le décalage est mesuré sur le premier fichier caméra uniquement : les fichiers suivants sont
+                    // recollés au premier (décalage propre, déjà corrigé ailleurs) et fausseraient la corrélation.
+                    let cameraQuaternions = cameraSamples.map { unit($0.quaternionW, $0.quaternionX, $0.quaternionY, $0.quaternionZ) }
+                    let raceBoxQuaternions = fgpxIMU.map { $0.flatMap { unit($0.quaternionW, $0.quaternionX, $0.quaternionY, $0.quaternionZ) } }
+                    let times = cameraSamples.map { $0.date.timeIntervalSinceReferenceDate }
+                    var firstFileEnd = times.count
+                    if segmentStartDates.count > 1 {
+                        let secondStart = segmentStartDates[1].timeIntervalSinceReferenceDate
+                        firstFileEnd = times.firstIndex { $0 >= secondStart } ?? times.count
+                    }
+                    let firstFile = 0..<firstFileEnd
+                    let estimate = IMUOffsetEstimator.estimate(
+                        times: Array(times[firstFile]), camera: Array(cameraQuaternions[firstFile]),
+                        raceBox: Array(raceBoxQuaternions[firstFile])
+                    )
+                    if let estimate, estimate.correlation >= 0.4 {
+                        let offset = (max(-60, min(60, estimate.offset)) * 100).rounded() / 100
+                        offsetText = String(offset)
+                        advance(0, message: "Décalage GPS calculé : \(String(format: "%.2f", offset)) s (corrélation \(String(format: "%.2f", estimate.correlation))).")
+                    } else {
+                        advance(0, message: "Décalage GPS non calculable (corrélation trop faible ou vol trop court) : valeur par défaut 2 s.")
+                    }
+                }
+                try offsetText.write(to: gpsOffsetURL, atomically: true, encoding: .utf8)
+            }
             if rawGyro {
                 if let failure = rawGyroCollector?.failureMessage {
                     advance(0, message: failure)
@@ -1082,7 +1210,13 @@ private enum ABVCreatorPipeline {
                     advance(0, message: "Gyroscopes bruts écrits (\(rawGyroSamples.count) échantillons).")
                 }
             }
-            try "1.11-native".write(to: output.appendingPathComponent("version.txt"), atomically: true, encoding: .utf8)
+            if bundledFGPX != nil {
+                // Indique au viewer où se trouvent les données du .fgpx : GPS principal ou GPS3.
+                try (fgpxIsPrimary ? "fgpx" : "gps3").write(
+                    to: output.appendingPathComponent(fgpxGPSRoleFileName), atomically: true, encoding: .utf8
+                )
+            }
+            try appVersionText().write(to: output.appendingPathComponent("version.txt"), atomically: true, encoding: .utf8)
             if usesX6 {
                 // Angle de montage par défaut : 0° pour l'X6 (15° pour l'X4, valeur du viewer).
                 try "0.0".write(to: output.appendingPathComponent("mounting_pitch.txt"), atomically: true, encoding: .utf8)
@@ -1092,9 +1226,11 @@ private enum ABVCreatorPipeline {
             return CreationResult(url: output, flightDate: cameraSamples[0].date)
         } catch {
             if keepVideo {
-                removeAllExceptVideos(in: output, keepBookmarks: keepBookmarks)
-            } else if keepBookmarks {
-                removeAllExceptVideos(in: output, keepVideos: false, keepBookmarks: true)
+                removeAllExceptVideos(in: output, keepBookmarks: keepBookmarks, keepGPSOffset: keepGPSOffset)
+            } else if keepBookmarks || keepGPSOffset {
+                removeAllExceptVideos(
+                    in: output, keepVideos: false, keepBookmarks: keepBookmarks, keepGPSOffset: keepGPSOffset
+                )
             } else {
                 try? fileManager.removeItem(at: output)
             }
@@ -1103,11 +1239,15 @@ private enum ABVCreatorPipeline {
     }
 
     nonisolated static let bookmarkFileName = "bookmark.csv"
+    nonisolated static let gpsOffsetFileName = "gps_offset.txt"
+    /// Contient « fgpx » si le .fgpx est le GPS principal, « gps3 » s'il est en GPS3.
+    nonisolated static let fgpxGPSRoleFileName = "fgpx_gps_role.txt"
 
     /// Supprime tout le contenu du paquet sauf les vidéos déjà converties (et, si demandé, les favoris).
-    nonisolated static func removeAllExceptVideos(in package: URL, keepVideos: Bool = true, keepBookmarks: Bool = false) {
-        var keep: Set<String> = keepVideos ? ["front.mp4", "back.mp4", "video360.mp4"] : []
+    nonisolated static func removeAllExceptVideos(in package: URL, keepVideos: Bool = true, keepBookmarks: Bool = false, keepGPSOffset: Bool = false) {
+        var keep: Set<String> = keepVideos ? ["front.mp4", "back.mp4", "video360.mp4", ABVIncludeInsv.folderName] : []
         if keepBookmarks { keep.insert(bookmarkFileName) }
+        if keepGPSOffset { keep.insert(gpsOffsetFileName) }
         let items = (try? FileManager.default.contentsOfDirectory(atPath: package.path)) ?? []
         for name in items where !keep.contains(name) {
             try? FileManager.default.removeItem(at: package.appendingPathComponent(name))
@@ -1811,6 +1951,167 @@ private enum ABVCreatorPipeline {
         return result
     }
 
+    // MARK: - FGPX (RaceBoxStudio)
+
+    /// Une ligne de l'export .fgpx : trajectoire fusionnée, attitude de l'avion (déjà calée) et accélérations
+    /// en axes avion (avant, gauche, haut), en g (force spécifique, +1 g vers le haut au repos).
+    struct FGPXSample: Sendable {
+        var date: Date
+        var latitude: Double
+        var longitude: Double
+        /// Altitude MSL en mètres.
+        var altitude: Double
+        var velocityEast: Double
+        var velocityNorth: Double
+        var velocityUp: Double
+        var speedKmh: Double
+        var satellites: Int?
+        /// Attitude avion → ENU (x est, y nord, z haut) ; axes avion : x avant, y gauche, z haut.
+        var attitude: simd_quatd
+        var accelerationForward: Double
+        var accelerationLeft: Double
+        var accelerationUp: Double
+    }
+
+    /// Lit un .fgpx : CSV dont les lignes « # » sont des métadonnées, puis l'en-tête des colonnes.
+    nonisolated static func loadFGPX(from url: URL) throws -> [FGPXSample] {
+        let text = try String(contentsOf: url, encoding: .utf8)
+        var startUTC: Date?
+        var header: [String: Int]?
+        var samples: [FGPXSample] = []
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        func parseDate(_ string: String) -> Date? { iso.date(from: string) ?? isoPlain.date(from: string) }
+
+        for line in text.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("#") {
+                let body = line.dropFirst().trimmingCharacters(in: .whitespaces)
+                if body.hasPrefix("start_utc:") {
+                    startUTC = parseDate(body.dropFirst("start_utc:".count).trimmingCharacters(in: .whitespaces))
+                }
+                continue
+            }
+            let fields = line.split(separator: ",", omittingEmptySubsequences: false)
+            guard let columns = header else {
+                header = Dictionary(
+                    fields.enumerated().map { ($1.trimmingCharacters(in: .whitespaces), $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                continue
+            }
+            func value(_ name: String) -> Double? {
+                guard let index = columns[name], fields.indices.contains(index) else { return nil }
+                return Double(fields[index])
+            }
+            // Date : colonne UTC, à défaut début du vol + temps relatif.
+            var date: Date?
+            if let index = columns["utc"], fields.indices.contains(index), !fields[index].isEmpty {
+                date = parseDate(String(fields[index]))
+            }
+            if date == nil, let startUTC, let seconds = value("t_s") {
+                date = startUTC.addingTimeInterval(seconds)
+            }
+            guard let date,
+                  let lat = value("lat_deg"), let lon = value("lon_deg"),
+                  let qw = value("qw"), let qx = value("qx"), let qy = value("qy"), let qz = value("qz")
+            else { continue }
+            let attitude = simd_quatd(ix: qx, iy: qy, iz: qz, r: qw)
+            guard simd_length(attitude.vector) + abs(attitude.real) > 0.000_001 else { continue }
+            let velocityEast = value("vel_e_ms") ?? 0
+            let velocityNorth = value("vel_n_ms") ?? 0
+            samples.append(FGPXSample(
+                date: date, latitude: lat, longitude: lon, altitude: value("alt_msl_m") ?? 0,
+                velocityEast: velocityEast, velocityNorth: velocityNorth, velocityUp: value("vel_u_ms") ?? 0,
+                speedKmh: value("speed_kmh") ?? (velocityEast * velocityEast + velocityNorth * velocityNorth).squareRoot() * 3.6,
+                satellites: value("satellites").map { Int($0) },
+                attitude: attitude.normalized,
+                accelerationForward: value("accel_fwd_g") ?? 0,
+                accelerationLeft: value("accel_left_g") ?? 0,
+                accelerationUp: value("accel_up_g") ?? 0
+            ))
+        }
+        return samples.sorted { $0.date < $1.date }
+    }
+
+    /// Trajectoire du .fgpx au format des autres sources GPS (altitude en pieds, vitesse en km/h, taux de
+    /// montée en ft/min, cap = route sol). L'altitude est recalée comme pour les autres sources (+7 ft au décollage).
+    nonisolated static func gpsSamples(from fgpx: [FGPXSample]) -> [GPSSample] {
+        var result: [GPSSample] = []
+        result.reserveCapacity(fgpx.count)
+        var heading = 0.0
+        var launchAltitude = 0.0
+        for sample in fgpx where sample.latitude != 0 || sample.longitude != 0 {
+            let groundSpeed = (sample.velocityEast * sample.velocityEast + sample.velocityNorth * sample.velocityNorth).squareRoot()
+            // À l'arrêt la route sol n'est pas définie : on garde le dernier cap.
+            if groundSpeed > 1 {
+                heading = (atan2(sample.velocityEast, sample.velocityNorth) * 180 / .pi + 360)
+                    .truncatingRemainder(dividingBy: 360)
+            }
+            let altitude = sample.altitude * 3.28084
+            if launchAltitude == 0, sample.speedKmh > 80 { launchAltitude = altitude }
+            result.append(GPSSample(
+                date: sample.date, latitude: sample.latitude, longitude: sample.longitude, altitude: altitude,
+                speed: sample.speedKmh, heading: heading, verticalSpeed: sample.velocityUp * 196.850394,
+                satellites: sample.satellites
+            ))
+        }
+        for index in result.indices { result[index].altitude += 7 - launchAltitude }
+        return result
+    }
+
+    /// Attitude et accélérations du .fgpx à l'instant d'un échantillon caméra, dans le repère du viewer
+    /// (mêmes conventions que `x4_quat_*` / `x4_acc_*`, calage nul).
+    struct FGPXIMUSample: Sendable {
+        var quaternionW: Double
+        var quaternionX: Double
+        var quaternionY: Double
+        var quaternionZ: Double
+        var accelerationX: Double
+        var accelerationY: Double
+        var accelerationZ: Double
+    }
+
+    /// Pour chaque échantillon caméra, l'attitude et les accélérations du .fgpx interpolées à son instant
+    /// (nil hors de la plage du .fgpx, à 0,2 s près).
+    ///
+    /// Le viewer lit `x4_quat_*` comme `capteur × inversion × (rotation x de −90°) × calage` et en tire l'avant (axe y)
+    /// et le haut (axe z) du repère monde z haut ; `x4_acc_*` en m/s² (module = facteur de charge, signe d'après
+    /// l'axe y). On écrit donc l'attitude avion du .fgpx (avant x, gauche y, haut z) rapportée à ce repère, calage nul.
+    nonisolated static func fgpxIMUSamples(_ fgpx: [FGPXSample], for camera: [CameraSample]) -> [FGPXIMUSample?] {
+        guard let first = fgpx.first?.date, let last = fgpx.last?.date else {
+            return Array(repeating: nil, count: camera.count)
+        }
+        let times = fgpx.map { $0.date.timeIntervalSinceReferenceDate }
+        // avion (x avant, y gauche) → repère du viewer (y avant, x droite) : rotation de +90° autour de z ; on applique l'inverse.
+        let toViewerBody = simd_quatd(angle: -.pi / 2, axis: SIMD3(0, 0, 1))
+        // Inverse de la correction d'axes du viewer (rotation x de −90°), calage nul.
+        let undoAxisCorrection = simd_quatd(angle: .pi / 2, axis: SIMD3(1, 0, 0))
+        let standard = 9.80665
+        let margin = 0.2
+        return camera.map { sample in
+            let date = sample.date
+            guard date.timeIntervalSince(first) >= -margin, last.timeIntervalSince(date) >= -margin else { return nil }
+            let target = date.timeIntervalSinceReferenceDate
+            let nearest = nearestIndex(in: times, to: target)
+            let other = target >= times[nearest] ? min(nearest + 1, fgpx.count - 1) : max(nearest - 1, 0)
+            let span = times[other] - times[nearest]
+            let t = span == 0 ? 0 : max(0, min(1, (target - times[nearest]) / span))
+            let a = fgpx[nearest]
+            let b = fgpx[other]
+            let stored = simd_slerp(a.attitude, b.attitude, t) * toViewerBody * undoAxisCorrection
+            func mix(_ x: Double, _ y: Double) -> Double { x + (y - x) * t }
+            let forward = mix(a.accelerationForward, b.accelerationForward) * standard
+            let left = mix(a.accelerationLeft, b.accelerationLeft) * standard
+            let up = mix(a.accelerationUp, b.accelerationUp) * standard
+            // Repère accéléromètre du viewer : x droite, y haut (positif = facteur de charge positif), z avant.
+            return FGPXIMUSample(
+                quaternionW: stored.real, quaternionX: stored.imag.x, quaternionY: stored.imag.y, quaternionZ: stored.imag.z,
+                accelerationX: -left, accelerationY: up, accelerationZ: forward
+            )
+        }
+    }
+
     nonisolated static func loadIPhone(from url: URL) throws -> [IPhoneSample] {
         let text = try String(contentsOf: url, encoding: .utf8)
         let lines = text.split(whereSeparator: \.isNewline)
@@ -1842,7 +2143,8 @@ private enum ABVCreatorPipeline {
     }
 
     nonisolated static func writeMergedCSV(
-        camera: [CameraSample], gps: [GPSSample], gps2: [GPSSample] = [], phone: [IPhoneSample],
+        camera: [CameraSample], gps: [GPSSample], gps2: [GPSSample] = [], gps3: [GPSSample] = [], fgpxIMU: [FGPXIMUSample?] = [],
+        phone: [IPhoneSample],
         includeSatellites: Bool = true, to output: URL
     ) throws {
         let phoneColumns = ["iphone_lat", "iphone_lon", "iphone_alt", "iphone_speed", "iphone_heading",
@@ -1862,11 +2164,21 @@ private enum ABVCreatorPipeline {
         if hasGPS2 {
             headers += ["gps2_lat", "gps2_lon", "gps2_alt", "gps2_speed", "gps2_heading", "gps2_fpm", "gps2_ias"]
         }
+        let hasGPS3 = !gps3.isEmpty
+        if hasGPS3 {
+            headers += ["gps3_lat", "gps3_lon", "gps3_alt", "gps3_speed", "gps3_heading", "gps3_fpm", "gps3_ias"]
+        }
+        let hasFGPXIMU = !fgpxIMU.isEmpty
+        if hasFGPXIMU {
+            headers += ["fgpx_quat_w", "fgpx_quat_x", "fgpx_quat_y", "fgpx_quat_z",
+                        "fgpx_acc_x", "fgpx_acc_y", "fgpx_acc_z"]
+        }
         var outputText = headers.joined(separator: ",") + "\n"
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let gpsDates = gps.map(\.date)
         let gps2Dates = gps2.map(\.date)
+        let gps3Dates = gps3.map(\.date)
         let phoneDates = phone.map(\.date)
         for (index, sample) in camera.enumerated() {
             let g = gps[nearestIndex(in: gpsDates, to: sample.date)]
@@ -1889,9 +2201,42 @@ private enum ABVCreatorPipeline {
                     number(g2.heading), number(g2.verticalSpeed), number(g2.speed)
                 ]
             }
+            if hasGPS3 {
+                let g3 = gps3[nearestIndex(in: gps3Dates, to: sample.date)]
+                values += [
+                    number(g3.latitude), number(g3.longitude), number(g3.altitude), number(g3.speed),
+                    number(g3.heading), number(g3.verticalSpeed), number(g3.speed)
+                ]
+            }
+            if hasFGPXIMU {
+                if let v = fgpxIMU[index] {
+                    values += [
+                        number(v.quaternionW), number(v.quaternionX), number(v.quaternionY), number(v.quaternionZ),
+                        number(v.accelerationX), number(v.accelerationY), number(v.accelerationZ)
+                    ]
+                } else {
+                    values += Array(repeating: "", count: 7)
+                }
+            }
             outputText += values.joined(separator: ",") + "\n"
         }
         try outputText.write(to: output.appendingPathComponent("merged_data.csv"), atomically: true, encoding: .utf8)
+    }
+
+    /// Version du projet, numéro et date de build (date de l'exécutable), p. ex. « 1.0 (build 42) 2026-11-21 18:30:00 ».
+    nonisolated static func appVersionText() -> String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        var text = "\(version) (build \(build))"
+        if let url = Bundle.main.executableURL,
+           let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            text += " " + formatter.string(from: date)
+        }
+        return text
     }
 
     nonisolated static func writeMETARPlaceholder(to output: URL, start: Date) throws {

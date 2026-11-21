@@ -88,7 +88,6 @@ struct IPhonePortraitFlightView: View {
                 mountingPitch: model.mountingPitch,
                 isInverted: model.isCameraInverted,
                 showsAxes: model.shows3DAxes,
-                showsVerticalGrid: model.showsVerticalGrid,
                 showsTrajectoryTrail: model.showsTrajectoryTrail,
                 usesAbsoluteHeading: model.usesAbsoluteHeading,
                 accelerationX: model.renderingSample?.accelerationX ?? 0,
