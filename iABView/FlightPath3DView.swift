@@ -19,6 +19,8 @@ struct FlightPath3DView: View {
     var isCompact = false
     /// Facteur de zoom initial (> 1 : caméra plus proche de l'avion).
     var initialZoom: CGFloat = 1
+    /// Layout 4 : seules les informations de facteur de charge sont affichées (ni vitesse, ni altitude, ni légende GPS).
+    var showsOnlyLoadFactor = false
     private var overlayScale: CGFloat { isCompact ? 0.6 : 1 }
     @Environment(\.colorScheme) private var colorScheme
     @State private var cachedLoadSamples: [FlightSample] = []
@@ -110,8 +112,17 @@ struct FlightPath3DView: View {
         .onAppear(perform: refreshLoadSamplesCacheIfNeeded)
         .onChange(of: model.currentIndex) { _, _ in refreshLoadSamplesCacheIfNeeded() }
         .overlay(alignment: .bottomLeading) {
-            if model.currentSample?.gps2 != nil {
+            if !showsOnlyLoadFactor, model.currentSample?.gps2 != nil {
                 FlightPathGPSLegend()
+                .scaleEffect(overlayScale, anchor: .bottomLeading)
+                .padding(isCompact ? 6 : 12)
+                .allowsHitTesting(false)
+            } else if !showsOnlyLoadFactor {
+                // Jauge de vitesse à gauche, valeurs à sa droite.
+                FlightPathSpeedScale(
+                    speed: model.currentSample?.speed ?? 0,
+                    maximumSpeed: model.maximumSpeed
+                )
                 .scaleEffect(overlayScale, anchor: .bottomLeading)
                 .padding(isCompact ? 6 : 12)
                 .allowsHitTesting(false)
@@ -119,7 +130,9 @@ struct FlightPath3DView: View {
         }
         .overlay(alignment: .bottomTrailing) {
             Group {
-                if let sample = model.currentSample, let other = sample.gps2 {
+                if showsOnlyLoadFactor {
+                    EmptyView()
+                } else if let sample = model.currentSample, let other = sample.gps2 {
                     FlightPathDualGauges(
                         primary: model.activeGPSSource == .primary ? sample.gps : other,
                         secondary: model.activeGPSSource == .primary ? other : sample.gps,
@@ -128,13 +141,8 @@ struct FlightPath3DView: View {
                     )
                     .offset(y: 8)
                 } else {
-                    // Espacement négatif : rapproche la jauge de vitesse du bloc altitude / vitesse verticale.
                     HStack(alignment: .bottom, spacing: -10) {
                         Spacer()
-                        FlightPathSpeedScale(
-                            speed: model.currentSample?.speed ?? 0,
-                            maximumSpeed: model.maximumSpeed
-                        )
                         FlightPathAltitudeVerticalSpeedScale(
                             altitude: model.currentSample?.altitude ?? 0,
                             maximumAltitude: model.maximumAltitude,
@@ -814,13 +822,6 @@ private struct FlightPathSpeedScale: View {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 5) {
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("\(speed, format: .number.precision(.fractionLength(0))) km/h")
-                    .font(.caption.monospacedDigit().bold())
-                Text("\(maximumSpeed, format: .number.precision(.fractionLength(0))) max")
-                    .font(.system(size: 8).monospacedDigit())
-            }
-
             GeometryReader { proxy in
                 let ratio = max(0, min(1, speed / max(1, maximumSpeed)))
                 ZStack(alignment: .bottom) {
@@ -831,6 +832,13 @@ private struct FlightPathSpeedScale: View {
                 }
             }
             .frame(width: 9, height: 82)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(speed, format: .number.precision(.fractionLength(0))) km/h")
+                    .font(.caption.monospacedDigit().bold())
+                Text("\(maximumSpeed, format: .number.precision(.fractionLength(0))) max")
+                    .font(.system(size: 8).monospacedDigit())
+            }
         }
         .foregroundStyle(labelColor)
         .padding(6)

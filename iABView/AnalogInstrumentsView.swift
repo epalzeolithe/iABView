@@ -14,32 +14,65 @@ struct AnalogInstrumentsView: View {
     }
 }
 
+/// Vitesses caractéristiques de l'avion (km/h) : repères du badin et du HUD.
+enum AirspeedLimits {
+    /// VS0 : décrochage en configuration atterrissage.
+    static let stallLanding = 85.0
+    /// VFE : vitesse maximale volets sortis.
+    static let flapsExtended = 160.0
+    /// VNO : vitesse maximale en utilisation normale (début de l'arc jaune).
+    static let normalOperating = 300.0
+    /// VNE : vitesse à ne jamais dépasser (trait rouge).
+    static let neverExceed = 340.0
+}
+
 struct AirspeedIndicator: View {
     let speed: Double
 
-    private var needleAngle: Double {
-        max(0, min(360, speed)) / 360 * 340 - 135
+    /// Cadran gradué de 0 à 360 km/h sur 340°, à partir de −135° (angles dans le sens horaire depuis 3 h).
+    private static let fullScale = 360.0
+    private static let sweep = 340.0
+    private static let startAngle = -135.0
+
+    private static func angle(for speed: Double) -> Double {
+        max(0, min(fullScale, speed)) / fullScale * Self.sweep + Self.startAngle
+    }
+
+    private var needleAngle: Double { Self.angle(for: speed) }
+
+    /// Portion de cercle (0…1) correspondant à une vitesse, pour les arcs tracés avec `trim`.
+    private static func fraction(_ speed: Double) -> Double {
+        speed / fullScale * sweep / 360
+    }
+
+    private func arc(from lower: Double, to upper: Double, color: Color, inset: CGFloat, width: CGFloat = 5) -> some View {
+        Circle()
+            .trim(from: Self.fraction(lower), to: Self.fraction(upper))
+            .stroke(color, style: StrokeStyle(lineWidth: width, lineCap: .butt))
+            .rotationEffect(.degrees(Self.startAngle))
+            .padding(inset)
     }
 
     var body: some View {
         ZStack {
             DialBackground()
-            Circle()
-                .trim(from: 0, to: 300 / 360)
-                .stroke(.green, style: StrokeStyle(lineWidth: 5, lineCap: .butt))
-                .rotationEffect(.degrees(-225))
-                .padding(7)
-            Circle()
-                .trim(from: 300 / 360, to: 340 / 360)
-                .stroke(.yellow, lineWidth: 5)
-                .rotationEffect(.degrees(-225))
-                .padding(7)
-            Circle()
-                .trim(from: 340 / 360, to: 1)
-                .stroke(.red, lineWidth: 5)
-                .rotationEffect(.degrees(-225))
-                .padding(7)
-            DialTicks(count: 36, majorEvery: 5)
+            // Arc vert de VS0 à VNO (VS1 n'est pas renseignée), arc blanc VS0–VFE (volets), arc jaune VNO–VNE,
+            // trait rouge à VNE.
+            arc(from: AirspeedLimits.stallLanding, to: AirspeedLimits.normalOperating, color: .green, inset: 7)
+            arc(from: AirspeedLimits.stallLanding, to: AirspeedLimits.flapsExtended, color: .white, inset: 12, width: 3)
+            arc(from: AirspeedLimits.normalOperating, to: AirspeedLimits.neverExceed, color: .yellow, inset: 7)
+            arc(
+                from: AirspeedLimits.neverExceed - 1, to: AirspeedLimits.neverExceed + 1,
+                color: .red, inset: 5, width: 9
+            )
+            ForEach(0...36, id: \.self) { index in
+                let isMajor = index.isMultiple(of: 5)
+                Rectangle()
+                    .fill(.white)
+                    .frame(width: isMajor ? 2 : 1, height: isMajor ? 8 : 5)
+                    .offset(y: -38)
+                    .rotationEffect(.degrees(Self.angle(for: Double(index) * 10) + 90))
+            }
             Needle(angle: needleAngle)
             DialCaption(title: "BADIN", value: speed, unit: "km/h")
         }

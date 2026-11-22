@@ -145,9 +145,10 @@ struct ContentView: View {
             )
             // Layout 3 : pas de suivi dynamique de la vue 360°.
             .onChange(of: layout, initial: true) { _, newLayout in
-                model.setVideo360DynamicAllowed(newLayout != .videoMain)
-                // Layout 3 : vue 360° activée par défaut si elle est disponible.
-                model.setVideo360EnabledByDefault(newLayout == .videoMain)
+                // Layouts 3 et 5 : vue 360° fixe (le HUD doit rester conforme à l'image).
+                model.setVideo360DynamicAllowed(newLayout != .videoMain && newLayout != .hud)
+                // Layouts 3 et 5 : vue 360° activée par défaut si elle est disponible.
+                model.setVideo360EnabledByDefault(newLayout == .videoMain || newLayout == .hud)
             }
             #if os(iOS)
             .toolbar { mainToolbar }
@@ -521,18 +522,6 @@ struct ContentView: View {
                 }
                 .disabled(model.samples.isEmpty)
 
-                #if os(macOS)
-                Button {
-                    recorder.toggleRecording()
-                } label: {
-                    Label(
-                        recorder.isRecording ? "Arrêter l’enregistrement" : "Enregistrer",
-                        systemImage: recorder.isRecording ? "stop.circle.fill" : "record.circle"
-                    )
-                }
-                .tint(recorder.isRecording ? .red : nil)
-                #endif
-
                 }
             }
     }
@@ -872,11 +861,14 @@ private struct BookmarkRowHighlight: View {
 }
 
 /// Dispositions de l'espace de travail : 1 = standard, 2 = chase cam plein cadre avec incrustations,
-/// 3 = vidéo de droite (360° ou non) plein cadre, chase cam en incrustation à sa place.
+/// 3 = vidéo de droite (360° ou non) plein cadre, chase cam en incrustation à sa place,
+/// 4 = comme le 2 avec la chase cam du visualiseur .fgpx de RaceBoxStudio.
 enum WorkspaceLayout: String, CaseIterable, Identifiable {
     case standard
     case chaseCam
     case videoMain
+    case raceBoxChase
+    case hud
 
     var id: String { rawValue }
 
@@ -885,6 +877,8 @@ enum WorkspaceLayout: String, CaseIterable, Identifiable {
         case .standard: "Layout 1 — Standard"
         case .chaseCam: "Layout 2 — Chase cam"
         case .videoMain: "Layout 3 — Vidéo plein cadre"
+        case .raceBoxChase: "Layout 4 — Vue cinéma"
+        case .hud: "Layout 5 — HUD"
         }
     }
 }
@@ -905,6 +899,24 @@ struct FlightWorkspace: View {
     @AppStorage(AerobaticOverlay.sizeKey) private var arestiSize = AerobaticOverlay.Size.medium
     @State private var fullScreenVideo: FlightVideoSelection?
     @State private var fullScreenInstrument: FlightInstrumentSelection?
+    // Layout 4 : facteur de taille de chacune des 4 incrustations, réglé par leurs poignées et conservé.
+    @AppStorage("cinemaInsetScaleFront") private var cinemaFrontScale = 1.0
+    @AppStorage("cinemaInsetScaleBack") private var cinemaBackScale = 1.0
+    @AppStorage("cinemaInsetScalePath") private var cinemaPathScale = 1.0
+    @AppStorage("cinemaInsetScaleMap") private var cinemaMapScale = 1.0
+    // Layout 2 (4 incrustations) et layout 3 (vidéo avant et chase cam) : même principe, réglages séparés.
+    /// Orientation et champ de vision de la vue 360° du layout 5 (le HUD s'y conforme).
+    @State private var hudCamera = Video360CameraState()
+    /// Projection de la vue 360° : réglage général de la barre d'outils (icône globe), auquel le HUD se conforme.
+    @AppStorage(Video360Projection.storageKey) private var hudProjection = Video360Projection.fisheye
+    /// Horizons artificiels réduits (seule la poignée reste visible).
+    @AppStorage("horizonsCollapsed") private var horizonsCollapsed = false
+    @AppStorage("chaseInsetScaleFront") private var chaseFrontScale = 1.0
+    @AppStorage("chaseInsetScaleBack") private var chaseBackScale = 1.0
+    @AppStorage("chaseInsetScalePath") private var chasePathScale = 1.0
+    @AppStorage("chaseInsetScaleMap") private var chaseMapScale = 1.0
+    @AppStorage("videoMainInsetScaleFront") private var videoMainFrontScale = 1.0
+    @AppStorage("videoMainInsetScaleChase") private var videoMainChaseScale = 1.0
 
     var body: some View {
         if model.isLoading {
@@ -1002,6 +1014,7 @@ struct FlightWorkspace: View {
         // est enveloppé dans un `ObservationScope` pour que seul le bloc concerné soit
         // réévalué à chaque tick de `currentIndex`, et non tout l'espace de travail.
         VStack(spacing: 6) {
+            VStack(spacing: 6) {
             switch layout {
             case .standard:
                 ObservationScope { videoRow }
@@ -1014,10 +1027,30 @@ struct FlightWorkspace: View {
                 chaseCamLayout(videoIsMain: false)
                     .frame(maxHeight: .infinity)
                     .layoutPriority(1)
+            case .raceBoxChase:
+                chaseCamLayout(videoIsMain: false, usesRaceBoxChase: true)
+                    .frame(maxHeight: .infinity)
+                    .layoutPriority(1)
             case .videoMain:
                 chaseCamLayout(videoIsMain: true)
                     .frame(maxHeight: .infinity)
                     .layoutPriority(1)
+            case .hud:
+                hudLayout
+                    .frame(maxHeight: .infinity)
+                    .layoutPriority(1)
+            }
+            }
+            .frame(maxHeight: .infinity)
+            .layoutPriority(1)
+            // Bille de dérapage, en bas au centre de la zone principale (le layout 1 la place sous la vue STL, les 2, 3 et 4 n'en ont pas, le 5 la réduit).
+            .overlay(alignment: .bottom) {
+                if layout == .hud {
+                    ObservationScope { SlipBallView(reading: model.currentSlip) }
+                        .scaleEffect(0.65, anchor: .bottom)
+                        .padding(.bottom, 8)
+                        .allowsHitTesting(false)
+                }
             }
 
             ObservationScope {
@@ -1061,7 +1094,7 @@ struct FlightWorkspace: View {
 
     /// Layout 2 : chase cam plein cadre, vidéos en haut, trajectoire et carte en bas, un horizon sur chaque côté.
     /// Layout 3 (`videoIsMain`) : la vidéo de droite prend le plein cadre et la chase cam l'incrustation du haut à droite.
-    private func chaseCamLayout(videoIsMain: Bool) -> some View {
+    private func chaseCamLayout(videoIsMain: Bool, usesRaceBoxChase: Bool = false) -> some View {
         GeometryReader { proxy in
             let insetWidth = max(160, proxy.size.width * 0.26)
             let insetHeight = max(120, proxy.size.height * 0.30)
@@ -1070,18 +1103,40 @@ struct FlightWorkspace: View {
             let videoWidth = videoIsMain ? insetWidth : max(200, proxy.size.width * 0.33)
             let videoHeight = videoIsMain ? insetHeight : max(150, proxy.size.height * 0.38)
             let horizonSize = max(60, min(proxy.size.height * 0.22, 170))
+            let cinema = usesRaceBoxChase
+            // Facteur de taille de chaque incrustation, propre à son layout.
+            let frontScale = videoIsMain ? $videoMainFrontScale : cinema ? $cinemaFrontScale : $chaseFrontScale
+            let backScale = cinema ? $cinemaBackScale : $chaseBackScale
+            let pathScale = videoIsMain ? $videoMainChaseScale : cinema ? $cinemaPathScale : $chasePathScale
+            let mapScale = cinema ? $cinemaMapScale : $chaseMapScale
+            let frontWidth = videoWidth * frontScale.wrappedValue
+            let frontHeight = videoHeight * frontScale.wrappedValue
+            let backWidth = videoWidth * backScale.wrappedValue
+            let backHeight = videoHeight * backScale.wrappedValue
+            // Layout 4 : trajectoire réduite pour laisser respirer la chase cam.
+            let pathWidth = insetWidth * (cinema ? 0.65 : 1) * pathScale.wrappedValue
+            let pathHeight = insetHeight * (cinema ? 0.65 : 1) * pathScale.wrappedValue
+            let mapWidth = insetWidth * mapScale.wrappedValue
+            let mapHeight = insetHeight * mapScale.wrappedValue
             ZStack {
                 if videoIsMain {
                     ObservationScope { backVideoPane(isCompact: false, directionPadInset: 50) }
                         .clipped()
+                } else if usesRaceBoxChase {
+                    RaceBoxChaseCam3DView(model: model, menuTrailingInset: backWidth + 6)
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                        .overlay { ObservationScope { loadFactorFrame(cornerRadius: 0) } }
                 } else {
-                    ChaseCamPane(model: model, onOpen: onOpenChaseCam3D, menuTrailingInset: videoWidth + 6)
+                    ChaseCamPane(model: model, onOpen: onOpenChaseCam3D, menuTrailingInset: backWidth + 6)
                         .overlay { ObservationScope { loadFactorFrame(cornerRadius: 0) } }
                 }
 
                 ObservationScope { frontVideoPane(isCompact: true) }
-                    .frame(width: videoWidth, height: videoHeight)
+                    .frame(width: frontWidth, height: frontHeight)
                     .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .modifier(InsetResizeHandle(
+                        isEnabled: true, scale: frontScale, width: frontWidth, height: frontHeight,
+                        corner: .bottomTrailing, available: proxy.size))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(6)
 
@@ -1089,13 +1144,19 @@ struct FlightWorkspace: View {
                     // Layout 3 : ni trajectoire ni carte, la chase cam occupe le coin bas gauche.
                     ChaseCamPane(model: model, onOpen: onOpenChaseCam3D)
                         .clipShape(RoundedRectangle(cornerRadius: 7))
-                        .frame(width: insetWidth, height: insetHeight)
+                        .frame(width: pathWidth, height: pathHeight)
+                        .modifier(InsetResizeHandle(
+                            isEnabled: true, scale: pathScale, width: pathWidth, height: pathHeight,
+                            corner: .topTrailing, available: proxy.size))
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                         .padding(6)
                 } else {
                     ObservationScope { backVideoPane(isCompact: true) }
-                        .frame(width: videoWidth, height: videoHeight)
+                        .frame(width: backWidth, height: backHeight)
                         .clipShape(RoundedRectangle(cornerRadius: 7))
+                        .modifier(InsetResizeHandle(
+                            isEnabled: true, scale: backScale, width: backWidth, height: backHeight,
+                            corner: .bottomLeading, available: proxy.size))
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .padding(6)
 
@@ -1105,8 +1166,11 @@ struct FlightWorkspace: View {
                     #else
                     let compactFlightPath = true
                     #endif
-                    flightPathPane(isCompact: compactFlightPath, initialZoom: 1.3)
-                        .frame(width: insetWidth, height: insetHeight)
+                    flightPathPane(isCompact: compactFlightPath, initialZoom: 1.3, showsOnlyLoadFactor: usesRaceBoxChase)
+                        .frame(width: pathWidth, height: pathHeight)
+                        .modifier(InsetResizeHandle(
+                            isEnabled: true, scale: pathScale, width: pathWidth, height: pathHeight,
+                            corner: .topTrailing, available: proxy.size))
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                         .padding(6)
 
@@ -1120,7 +1184,10 @@ struct FlightWorkspace: View {
                         )
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 7))
-                    .frame(width: insetWidth, height: insetHeight)
+                    .frame(width: mapWidth, height: mapHeight)
+                    .modifier(InsetResizeHandle(
+                        isEnabled: true, scale: mapScale, width: mapWidth, height: mapHeight,
+                        corner: .topLeading, available: proxy.size))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                     .padding(6)
                 }
@@ -1141,28 +1208,55 @@ struct FlightWorkspace: View {
 
                 ObservationScope { arestiBadge(alignment: .bottom, bottomInset: 56) }
 
-                // Pastilles GS (km/h) et altitude (ft), sans libellé, en bas au centre.
-                ObservationScope { speedAltitudePills }
+                // Pastilles GS (km/h), altitude (ft) et, aux layouts 2 et 3 (pas la vue cinéma), cap (°), sans libellé, en bas au centre.
+                ObservationScope { speedAltitudePills(showsHeading: !usesRaceBoxChase) }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .padding(.horizontal, 6)
                     // Au-dessus du cadre de charge (7 pt) pour ne pas le toucher.
                     .padding(.bottom, 16)
                     .allowsHitTesting(false)
 
-                // Layout 3 : pas d'horizons artificiels.
-                if !videoIsMain {
-                    ObservationScope { horizon(.wings, size: horizonSize) }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                        .padding(6)
-                        .allowsHitTesting(false)
+                // Layouts 3 et 4 : pas d'horizons artificiels.
+                if !videoIsMain && !usesRaceBoxChase {
+                    HStack(spacing: 4) {
+                        if !horizonsCollapsed {
+                            ObservationScope { horizon(.wings, size: horizonSize) }
+                                .allowsHitTesting(false)
+                        }
+                        horizonsHandle(systemImage: horizonsCollapsed ? "chevron.right" : "chevron.left")
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .padding(6)
 
-                    ObservationScope { horizon(.triangle, size: horizonSize) }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                        .padding(6)
-                        .allowsHitTesting(false)
+                    HStack(spacing: 4) {
+                        horizonsHandle(systemImage: horizonsCollapsed ? "chevron.left" : "chevron.right")
+                        if !horizonsCollapsed {
+                            ObservationScope { horizon(.triangle, size: horizonSize) }
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    .padding(6)
                 }
             }
         }
+    }
+
+    /// Poignée qui cache ou rétablit d'un coup les horizons artificiels (pas de taille intermédiaire).
+    private func horizonsHandle(systemImage: String) -> some View {
+        Button {
+            horizonsCollapsed.toggle()
+        } label: {
+            Image(systemName: systemImage)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 20, height: 56)
+                .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(horizonsCollapsed ? "Afficher les horizons artificiels" : "Masquer les horizons artificiels")
+        .accessibilityLabel(horizonsCollapsed ? "Afficher les horizons artificiels" : "Masquer les horizons artificiels")
     }
 
     private func horizon(_ marker: ArtificialHorizonMarker, size: CGFloat) -> some View {
@@ -1208,7 +1302,9 @@ struct FlightWorkspace: View {
                     isVideo360: model.isVideo360Enabled,
                     video360Offset: model.video360DynamicOffset,
                     video360YawPreset: model.video360FrontPreset,
-                    isCompact: isCompact
+                    isCompact: isCompact,
+                    showsEngineRPM: !isCompact && layout == .standard,
+                    engineRPM: model.currentEngineRPM
                 )
                 .id(model.isVideo360Enabled)
                 if !isCompact {
@@ -1239,6 +1335,91 @@ struct FlightWorkspace: View {
             #endif
     }
 
+    /// Layout 5 : vidéo avant plein cadre (360° rectiligne verrouillée si disponible) et HUD conforme par-dessus.
+    private var hudLayout: some View {
+        ZStack {
+            ObservationScope {
+                VideoPane(
+                    title: model.isVideo360Enabled ? "Vidéo 360° avant" : "Caméra avant",
+                    player: model.isVideo360Enabled ? model.player360 : model.displayedFrontPlayer,
+                    timestamp: model.currentSample?.timestamp,
+                    elapsedTime: model.currentTime,
+                    previousBookmark: model.previousBookmarkName,
+                    upcomingBookmark: model.upcomingBookmarkName,
+                    flightSample: model.currentSample,
+                    showsFlightData: false,
+                    timestampAlignment: .bottomTrailing,
+                    mountingPitch: model.mountingPitch,
+                    isCameraInverted: model.isCameraInverted,
+                    isVideo360: model.isVideo360Enabled,
+                    video360YawPreset: nil,
+                    isVideo360Locked: model.hudCameraLock != nil,
+                    fieldOfViewAlignment: .topLeading,
+                    // Vue verrouillée dans l'ABV, sinon de face ; reprise à l'ouverture d'un ABV et au recentrage.
+                    video360CameraRestore: Video360CameraRestore(
+                        state: model.hudCameraLock ?? Video360CameraState(), revision: model.hudCameraRevision
+                    ),
+                    onVideo360CameraChange: { hudCamera = $0 }
+                )
+                .id(model.isVideo360Enabled)
+            }
+
+            ObservationScope {
+                FlightHUDView(
+                    sample: model.currentSample,
+                    mountingPitch: model.mountingPitch,
+                    isCameraInverted: model.isCameraInverted,
+                    yawOffset: model.hudYawOffset,
+                    signedLoadFactor: model.currentSignedLoadFactor,
+                    camera: model.isVideo360Enabled ? hudCamera : Video360CameraState(),
+                    projection: model.isVideo360Enabled ? hudProjection : .standard,
+                    offset: model.hudOffset
+                )
+            }
+
+            ObservationScope { arestiBadge(alignment: arestiCorner.alignment) }
+        }
+        .overlay { ObservationScope { loadFactorFrame(cornerRadius: 0) } }
+        .overlay(alignment: .topTrailing) { ObservationScope { hudCameraMenu } }
+        .overlay(alignment: .bottomLeading) {
+            ObservationScope {
+                HUDOffsetPad(offset: model.hudOffset) { right, up in model.nudgeHUDOffset(right: right, up: up) }
+                    .padding(10)
+            }
+        }
+        .padding(6)
+    }
+
+    /// Options de la vue 360° du layout 5 : verrouillage de la position (enregistrée dans l'ABV) et recentrage.
+    @ViewBuilder
+    private var hudCameraMenu: some View {
+        if model.isVideo360Enabled {
+            Menu {
+                Toggle(
+                    "Verrouiller la vue",
+                    isOn: Binding(
+                        get: { model.hudCameraLock != nil },
+                        set: { isLocked in
+                            if isLocked { model.lockHUDCamera(hudCamera) } else { model.unlockHUDCamera() }
+                        }
+                    )
+                )
+                Button("Recentrer la vue") { model.recenterHUDCamera() }
+                    .disabled(model.hudCameraLock != nil)
+            } label: {
+                Image(systemName: "ellipsis.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white, .black.opacity(0.55))
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .padding(6)
+            .accessibilityLabel("Options de la vue 360°")
+        }
+    }
+
     /// Cadre coloré selon le facteur de charge, même code couleur que la jauge de la trajectoire 3D.
     @ViewBuilder
     private func loadFactorFrame(cornerRadius: CGFloat) -> some View {
@@ -1253,11 +1434,16 @@ struct FlightWorkspace: View {
         }
     }
 
-    private var speedAltitudePills: some View {
+    private func speedAltitudePills(showsHeading: Bool = false) -> some View {
         let sample = model.currentSample
         return HStack(spacing: 10) {
             pill(String(format: "%.0f km/h", sample?.speed ?? 0), color: .green)
             pill(String(format: "%.0f ft", sample?.altitude ?? 0), color: .blue)
+            if showsHeading {
+                let heading = ((sample?.heading ?? 0).truncatingRemainder(dividingBy: 360) + 360)
+                    .truncatingRemainder(dividingBy: 360)
+                pill(String(format: "%03.0f°", heading), color: .gray)
+            }
             // Même code couleur que le cadre de la vidéo et la jauge de la trajectoire 3D.
             pill(
                 String(format: "%.1f G", model.currentSignedLoadFactor),
@@ -1364,6 +1550,13 @@ struct FlightWorkspace: View {
                 aircraftPane
                     .frame(width: paneWidth)
                     .frame(maxHeight: .infinity)
+                    // Layout 1 : la bille, réduite, est posée en bas de la vue STL.
+                    .overlay(alignment: .bottom) {
+                        ObservationScope { SlipBallView(reading: model.currentSlip) }
+                            .scaleEffect(0.65, anchor: .bottom)
+                            .padding(.bottom, 4)
+                            .allowsHitTesting(false)
+                    }
                     .clipped()
             }
             .frame(width: leftColumnWidth)
@@ -1374,16 +1567,21 @@ struct FlightWorkspace: View {
             // run taller than the row and get clipped.
             let horizonSize = max(60, (workspaceSize.height - 8) / 2)
 
-            ObservationScope {
-                TelemetryPanel(
-                    sample: model.currentSample,
-                    signedLoadFactor: model.currentSignedLoadFactor,
-                    mountingPitch: model.mountingPitch,
-                    isCameraInverted: model.isCameraInverted,
-                    horizonSize: horizonSize
-                )
+            HStack(spacing: 4) {
+                if !horizonsCollapsed {
+                    ObservationScope {
+                        TelemetryPanel(
+                            sample: model.currentSample,
+                            signedLoadFactor: model.currentSignedLoadFactor,
+                            mountingPitch: model.mountingPitch,
+                            isCameraInverted: model.isCameraInverted,
+                            horizonSize: horizonSize
+                        )
+                    }
+                    .frame(width: horizonSize, height: horizonSize * 2 + 8)
+                }
+                horizonsHandle(systemImage: horizonsCollapsed ? "chevron.right" : "chevron.left")
             }
-            .frame(width: horizonSize, height: horizonSize * 2 + 8)
             .frame(maxHeight: .infinity)
 
             flightPathPane()
@@ -1448,9 +1646,9 @@ struct FlightWorkspace: View {
         #endif
     }
 
-    private func flightPathPane(isCompact: Bool = false, initialZoom: CGFloat = 1) -> some View {
+    private func flightPathPane(isCompact: Bool = false, initialZoom: CGFloat = 1, showsOnlyLoadFactor: Bool = false) -> some View {
         ZStack(alignment: .bottom) {
-            FlightPath3DView(model: model, isCompact: isCompact, initialZoom: initialZoom)
+            FlightPath3DView(model: model, isCompact: isCompact, initialZoom: initialZoom, showsOnlyLoadFactor: showsOnlyLoadFactor)
         }
         .clipShape(RoundedRectangle(cornerRadius: 7))
         #if !os(macOS)
@@ -1564,12 +1762,59 @@ private struct Video360Toggles: View {
     }
 }
 
+/// Poignée de redimensionnement d'une incrustation (layout 4) : placée au coin tourné vers l'intérieur de l'écran,
+/// elle agrandit ou réduit l'incrustation en gardant son coin extérieur fixe. Le facteur est borné par la taille disponible.
+private struct InsetResizeHandle: ViewModifier {
+    let isEnabled: Bool
+    @Binding var scale: Double
+    let width: CGFloat
+    let height: CGFloat
+    let corner: Alignment
+    let available: CGSize
+    @State private var startScale: Double?
+
+    private var signs: (x: CGFloat, y: CGFloat) {
+        (corner.horizontal == .trailing ? 1 : -1, corner.vertical == .bottom ? 1 : -1)
+    }
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: corner) {
+            if isEnabled {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+                    .background(.black.opacity(0.5), in: Circle())
+                    .rotationEffect(.degrees(signs.x * signs.y > 0 ? 0 : 90))
+                    .contentShape(Circle())
+                    .padding(3)
+                    .gesture(
+                        // Coordonnées globales : la poignée bouge avec l'incrustation, pas le geste.
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                            .onChanged { value in
+                                let start = startScale ?? scale
+                                startScale = start
+                                let growth = signs.x * value.translation.width + signs.y * value.translation.height
+                                let baseSize = (width + height) / CGFloat(max(scale, 0.01))
+                                let limit = min(2.5, Double(min(available.width * 0.6 / (width / CGFloat(scale)),
+                                                                available.height * 0.6 / (height / CGFloat(scale)))))
+                                scale = min(max(start + Double(growth / baseSize), 0.4), max(0.4, limit))
+                            }
+                            .onEnded { _ in startScale = nil }
+                    )
+                    .accessibilityLabel("Redimensionner l'incrustation")
+            }
+        }
+    }
+}
+
 private struct ChaseCamPane: View {
     let model: FlightViewModel
     let onOpen: () -> Void
     /// Décalage du menu depuis le bord droit (layout 2 : évite l'incrustation vidéo de droite).
     var menuTrailingInset: CGFloat = 0
-    @State private var options = ChaseCam3DOptions()
+    /// Cadrage et options conservés d'un lancement à l'autre.
+    @AppStorage("chaseCamInsetOptions") private var options = ChaseCam3DOptions()
 
     var body: some View {
         ChaseCam3DView(
@@ -1577,6 +1822,10 @@ private struct ChaseCamPane: View {
             loadsDetailTiles: true, isInteractive: true
         )
         .clipShape(RoundedRectangle(cornerRadius: 7))
+        // Données issues d'un .fgpx : GPS Smoothing désactivé par défaut (modifiable ensuite).
+        .onChange(of: model.hasFGPXAttitude) { _, hasFGPX in
+            options.smoothsGPS = !hasFGPX
+        }
         // Pas de calque par-dessus la vue SceneKit : elle doit recevoir la souris (orbite, zoom).
         // Les options et l'ouverture de la fenêtre passent par un petit menu en coin.
         .overlay(alignment: .topTrailing) {
@@ -1607,6 +1856,7 @@ private struct ChaseCamPane: View {
                 Divider()
                 Toggle("Trajectoire complète", isOn: $options.showsFullPath)
                 Toggle("Vue satellite", isOn: $options.showsSatellite)
+                Toggle("Ligne de projection", isOn: $options.showsDropLine)
                 Toggle("GPS Smoothing", isOn: $options.smoothsGPS)
                 Divider()
                 Button("Ouvrir la fenêtre Cam 3D", action: onOpen)

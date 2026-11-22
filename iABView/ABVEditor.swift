@@ -162,7 +162,10 @@ final class ABVEditorModel {
             outputURL = nil
             state = .idle
             progress = 0
-            player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+            let item = AVPlayerItem(asset: asset)
+            // Pas d'audio spatial ni de suivi de la tête (AirPods).
+            item.allowedAudioSpatializationFormats = []
+            player.replaceCurrentItem(with: item)
             bookmarks = FlightBundleLoader.loadBookmarks(from: url.appendingPathComponent("bookmark.csv"))
                 .map { ABVEditorBookmark(name: $0.name, time: Double($0.frame) / self.frameRate) }
             let measured = await Task.detached { ABVEditorPipeline.measure(url) }.value

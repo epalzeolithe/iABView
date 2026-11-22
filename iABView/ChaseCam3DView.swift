@@ -45,35 +45,48 @@ enum ChaseCam3DPreset: String, CaseIterable, Identifiable {
     case wingtip = "Bout d'aile"
     /// Caméra solidaire de l'avion, en haut de la dérive, tournée vers l'avant.
     case tail = "Empennage"
+    /// Caméra solidaire de l'avion, au bout de l'aile gauche reculée vers l'arrière, tournée vers l'avion.
+    case wingtipBack = "3 quart arrière"
+    /// Caméra solidaire de l'avion, à gauche et en avant de l'aile, tournée vers l'avion.
+    case wingtipFront = "3 quart avant"
+    /// Caméra solidaire de l'avion, loin devant lui, tournée vers l'avion.
+    case front = "Devant l'avion"
+    /// Comme « Devant l'avion », mais la caméra ne suit que le cap de l'avion : l'horizon reste à plat.
+    case frontLevel = "Devant l'avion à plat"
+    /// Passe toutes les 5 s, au hasard, à l'un des autres cadrages, avec une transition fluide de la caméra.
+    case cyclic = "Cyclique"
 
     var id: String { rawValue }
 
+    /// Cadrages parmi lesquels le mode cyclique pioche.
+    static let cyclicCandidates = allCases.filter { $0 != .cyclic }
+
     /// Cadrage rigidement lié à l'avion (il en suit tous les mouvements, sans lissage).
-    var isFixedToAircraft: Bool { self == .wingtip || self == .tail }
+    var isFixedToAircraft: Bool { self == .wingtip || self == .tail || self == .wingtipBack || self == .wingtipFront || self == .front || self == .frontLevel }
 
     /// Distance caméra-avion, en mètres.
     var distance: Float {
         switch self {
-        case .dynamic: 32
+        case .dynamic, .cyclic: 32
         case .close: 22
         case .standard: 40
         case .wide: 90
         case .side: 45
         case .top: 70
-        case .wingtip, .tail: 0
+        case .wingtip, .tail, .wingtipBack, .wingtipFront, .front, .frontLevel: 0
         }
     }
 
     /// Élévation de la caméra au-dessus de l'avion, en radians.
     var elevation: Float {
         let degrees: Float = switch self {
-        case .dynamic: 14
+        case .dynamic, .cyclic: 14
         case .close: 12
         case .standard: 18
         case .wide: 25
         case .side: 8
         case .top: 70
-        case .wingtip, .tail: 0
+        case .wingtip, .tail, .wingtipBack, .wingtipFront, .front, .frontLevel: 0
         }
         return degrees * .pi / 180
     }
@@ -163,13 +176,55 @@ private struct HeadingEstimator {
 }
 
 /// Options de la chase cam 3D incrustée, modifiables par son menu contextuel (clic droit).
-struct ChaseCam3DOptions: Equatable {
+struct ChaseCam3DOptions: Equatable, Codable, RawRepresentable {
     var preset: ChaseCam3DPreset = .close
     var showsFullPath = false
     var showsSatellite = true
     var smoothsGPS = true
     /// Cadenas : l'angle choisi à la souris est conservé au relâchement (sinon la caméra revient au cadrage).
     var locksOrbit = false
+    /// Trait vertical qui relie l'avion au sol.
+    var showsDropLine = false
+
+    // Stockage dans `@AppStorage` : les options de l'incrustation sont conservées au prochain lancement.
+    init() {}
+
+    init?(rawValue: String) {
+        guard let data = rawValue.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+        self = decoded
+    }
+
+    var rawValue: String {
+        guard let data = try? JSONEncoder().encode(self), let text = String(data: data, encoding: .utf8) else { return "" }
+        return text
+    }
+
+    // Codable explicite : pour un `RawRepresentable` de `String`, l'implémentation par défaut d'`Encodable`
+    // passe par `rawValue`, qui ré-encode `self` : récursion infinie (débordement de pile).
+    private enum CodingKeys: String, CodingKey {
+        case preset, showsFullPath, showsSatellite, smoothsGPS, locksOrbit, showsDropLine
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        preset = try container.decodeIfPresent(String.self, forKey: .preset).flatMap(ChaseCam3DPreset.init(rawValue:)) ?? preset
+        showsFullPath = try container.decodeIfPresent(Bool.self, forKey: .showsFullPath) ?? showsFullPath
+        showsSatellite = try container.decodeIfPresent(Bool.self, forKey: .showsSatellite) ?? showsSatellite
+        smoothsGPS = try container.decodeIfPresent(Bool.self, forKey: .smoothsGPS) ?? smoothsGPS
+        locksOrbit = try container.decodeIfPresent(Bool.self, forKey: .locksOrbit) ?? locksOrbit
+        showsDropLine = try container.decodeIfPresent(Bool.self, forKey: .showsDropLine) ?? showsDropLine
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(preset.rawValue, forKey: .preset)
+        try container.encode(showsFullPath, forKey: .showsFullPath)
+        try container.encode(showsSatellite, forKey: .showsSatellite)
+        try container.encode(smoothsGPS, forKey: .smoothsGPS)
+        try container.encode(locksOrbit, forKey: .locksOrbit)
+        try container.encode(showsDropLine, forKey: .showsDropLine)
+    }
 }
 
 /// Deuxième chase cam : l'avion STL (attitude, cap absolu, traînée) évolue à sa position GPS 3D
@@ -190,6 +245,7 @@ struct ChaseCam3DView: View {
     @State private var showsSatellite = true
     @State private var smoothsGPS = true
     @State private var locksOrbit = false
+    @State private var showsDropLine = false
     #if os(macOS)
     @State private var recorder = ScreenRecorder()
     @State private var hostWindow: NSWindow?
@@ -208,6 +264,7 @@ struct ChaseCam3DView: View {
             showsSatellite: isInset ? insetOptions.showsSatellite : showsSatellite,
             smoothsGPS: isInset ? insetOptions.smoothsGPS : smoothsGPS,
             locksOrbit: isInset ? insetOptions.locksOrbit : locksOrbit,
+            showsDropLine: isInset ? insetOptions.showsDropLine : showsDropLine,
             isInset: isInset,
             loadsDetailTiles: !isInset || loadsDetailTiles,
             isInteractive: !isInset || isInteractive,
@@ -234,6 +291,10 @@ struct ChaseCam3DView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Données issues d'un .fgpx : GPS Smoothing désactivé par défaut (modifiable ensuite).
+        .onChange(of: model.hasFGPXAttitude, initial: true) { _, hasFGPX in
+            smoothsGPS = !hasFGPX
+        }
         #if os(macOS)
         .background(WindowReader(window: $hostWindow))
         .alert(
@@ -272,6 +333,9 @@ struct ChaseCam3DView: View {
                 .toggleStyle(.switch)
                 .fixedSize()
             Toggle("GPS Smoothing", isOn: $smoothsGPS)
+                .toggleStyle(.switch)
+                .fixedSize()
+            Toggle("Ligne de projection", isOn: $showsDropLine)
                 .toggleStyle(.switch)
                 .fixedSize()
             Toggle("Verrouiller l'angle", isOn: $locksOrbit)
@@ -377,6 +441,12 @@ private struct ChaseCam3DHUD: View {
     }
 }
 
+/// Ciel de la chase cam, partagé avec la vue cinéma.
+enum ChaseCamSky {
+    static var image: CGImage? { ChaseCam3DScene.Coordinator.skyImage() }
+    static var horizonColor: CGColor { ChaseCam3DScene.Coordinator.horizonColor.cgColor }
+}
+
 private struct ChaseCam3DScene: PlatformViewRepresentable {
     let samples: [FlightSample]
     let samplesRevision: Int
@@ -389,6 +459,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
     let showsSatellite: Bool
     let smoothsGPS: Bool
     let locksOrbit: Bool
+    let showsDropLine: Bool
     let isInset: Bool
     let loadsDetailTiles: Bool
     let isInteractive: Bool
@@ -473,6 +544,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             showsSatellite: showsSatellite,
             smoothsGPS: smoothsGPS,
             locksOrbit: locksOrbit,
+            showsDropLine: showsDropLine,
             isInset: isInset,
             loadsDetailTiles: loadsDetailTiles,
             isPlaying: isPlaying
@@ -485,7 +557,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
         static let horizonColor = PlatformColor(red: 0.74, green: 0.87, blue: 0.97, alpha: 1)
 
         /// Dégradé de ciel 2:1 (zénith en haut, horizon au milieu, brume sous l'horizon).
-        private static func skyImage() -> CGImage? {
+        static func skyImage() -> CGImage? {
             let width = 1_024
             let height = 512
             guard let context = CGContext(
@@ -542,8 +614,8 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
         /// 1 unité de scène = 1 m. Le modèle STL (≈ 4,2 u d'envergure) est agrandi à l'échelle réelle.
         private let modelScale: Float = 2
         private let wingHalfSpan: Float = 2.1 * 2
-        private let trailDuration: TimeInterval = 15
-        private let trailPointCount = 150
+        private let trailDuration: TimeInterval = 40
+        private let trailPointCount = 400
         private let gridSpacing: Float = 100
         /// Côté d'une tuile de détail (m), altitude sous laquelle on les charge (m), et nombre maximal conservé.
         private let detailCellSide: Double = 800
@@ -586,6 +658,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
         private var isPinching = false
         /// Cadenas actif : la déviation manuelle n'est plus résorbée au relâchement.
         private var locksOrbit = false
+        private var showsDropLine = false
 
         /// Molette : zoome / dézoome. Renvoie `true` si l'événement est consommé.
         func handleScroll(_ delta: Float) -> Bool {
@@ -664,6 +737,21 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
         private var lastPlayerSeconds: TimeInterval?
         private var lastTrailSeconds: TimeInterval = -.infinity
         private var needsCameraSnap = true
+        private static let cyclicInterval: TimeInterval = 5
+        private static let transitionDuration: TimeInterval = 1.5
+        private static let orbitKey = "chaseCamInsetOrbit"
+        private var didRestoreOrbit = false
+        /// Dernier (azimut, élévation, zoom) enregistré.
+        private var savedOrbit = SIMD3<Float>.zero
+        private var cyclicPreset: ChaseCam3DPreset = .dynamic
+        /// Instant du prochain changement de cadrage en mode cyclique (0 : à armer à la prochaine image).
+        private var nextCyclicSwitch: TimeInterval = 0
+        private var lastEffectivePreset: ChaseCam3DPreset?
+        /// Pose de caméra de départ de la transition, relative à l'avion (position, point visé, haut).
+        private var transitionFrom: (position: SIMD3<Float>, target: SIMD3<Float>, up: SIMD3<Float>, fieldOfView: CGFloat)?
+        /// Vrai à la première image d'un nouveau cadrage : l'état lissé de la caméra est recalé dessus.
+        private var snapForPresetChange = false
+        private var transitionStart: TimeInterval = 0
         private var chaseHeading: Float = 0
         private var chaseClimb: Float = 0
         private var hasChaseDirection = false
@@ -691,6 +779,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             showsSatellite: Bool,
             smoothsGPS: Bool,
             locksOrbit: Bool,
+            showsDropLine: Bool,
             isInset: Bool,
             loadsDetailTiles: Bool,
             isPlaying: Bool
@@ -703,6 +792,8 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             idleFrames = 0
             self.showsSatellite = showsSatellite
             self.locksOrbit = locksOrbit
+            self.showsDropLine = showsDropLine
+            if !showsDropLine { dropLine.isHidden = true }
             let smoothingChanged = self.smoothsGPS != smoothsGPS
             self.smoothsGPS = smoothsGPS
             self.mountingPitch = mountingPitch
@@ -711,7 +802,19 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
                 self.preset = preset
                 // Nouveau cadrage : retour au zoom par défaut.
                 orbitZoom = 0
+                nextCyclicSwitch = 0
+                cyclicPreset = .dynamic
                 needsCameraSnap = true
+            }
+            // Incrustation : l'angle et le zoom choisis à la souris sont retrouvés au lancement suivant.
+            if isInset, !didRestoreOrbit {
+                didRestoreOrbit = true
+                if let saved = UserDefaults.standard.array(forKey: Self.orbitKey) as? [Double], saved.count == 3 {
+                    orbitYaw = Float(saved[0])
+                    orbitPitch = Float(saved[1])
+                    orbitZoom = Float(saved[2])
+                    savedOrbit = SIMD3(orbitYaw, orbitPitch, orbitZoom)
+                }
             }
             self.player = player
             fullPathNode.isHidden = !showsFullPath
@@ -749,47 +852,38 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             satelliteTask?.cancel()
 
             // L'incrustation, petite à l'écran, se contente d'une mosaïque allégée (≈ 9 Mo de textures).
+            // Comme en layout 4 : tuiles fixes de 6 km (≈ 6 m/pixel), 7×7 sur Mac, 5×5 ailleurs.
             #if os(macOS)
-            let gridSize = isInset ? 3 : 5
+            let gridSize = 7
             #else
-            let gridSize = 3
+            let gridSize = 5
             #endif
-            let pixels: CGFloat = isInset ? 512 : 1_024
-            let tileSide = satelliteSide / Double(gridSize)
+            let pixels: CGFloat = 1_024
+            let tileSide = 6_000.0
             let metersPerDegree = 111_320.0
             let cosineLatitude = cos(center.latitude * .pi / 180)
             let requestedRevision = revision
 
-            // Centres des tuiles (décalages est/nord en mètres), triés du plus proche au plus lointain.
-            var offsets: [(east: Double, north: Double)] = []
-            for column in 0..<gridSize {
-                for row in 0..<gridSize {
-                    offsets.append((
-                        east: (Double(column) - Double(gridSize - 1) / 2) * tileSide,
-                        north: (Double(row) - Double(gridSize - 1) / 2) * tileSide
-                    ))
-                }
+            // Tuiles de la grille géographique fixe (réutilisables d'un vol à l'autre, cache disque),
+            // avec leur décalage est/nord en mètres par rapport au centre du vol, du plus proche au plus lointain.
+            var tiles = SatelliteTileCache.mosaicTiles(around: center, side: tileSide, gridSize: gridSize).map { tile in
+                (
+                    coordinate: tile,
+                    east: (tile.longitude - center.longitude) * metersPerDegree * cosineLatitude,
+                    north: (tile.latitude - center.latitude) * metersPerDegree
+                )
             }
-            offsets.sort { hypot($0.east, $0.north) < hypot($1.east, $1.north) }
+            tiles.sort { hypot($0.east, $0.north) < hypot($1.east, $1.north) }
 
             satelliteTask = Task { [weak self] in
-                for offset in offsets {
+                for offset in tiles {
                     if Task.isCancelled { return }
-                    let tileCenter = CLLocationCoordinate2D(
-                        latitude: center.latitude + offset.north / metersPerDegree,
-                        longitude: center.longitude + offset.east / (metersPerDegree * cosineLatitude)
-                    )
-                    let options = MKMapSnapshotter.Options()
-                    options.region = MKCoordinateRegion(
-                        center: tileCenter, latitudinalMeters: tileSide, longitudinalMeters: tileSide
-                    )
-                    options.mapType = .satellite
-                    options.size = CGSize(width: pixels, height: pixels)
                     // Une tuile qui échoue laisse un trou, sans bloquer les suivantes.
-                    guard let snapshot = try? await MKMapSnapshotter(options: options).start(),
-                          !Task.isCancelled else { continue }
+                    guard let image = await SatelliteTileCache.image(
+                        center: offset.coordinate, side: tileSide, pixels: Int(pixels)
+                    ), !Task.isCancelled else { continue }
                     self?.addSatelliteTile(
-                        snapshot.image,
+                        image,
                         east: offset.east,
                         north: offset.north,
                         side: tileSide,
@@ -849,31 +943,37 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
         private func updateDetailTiles(around position: SIMD3<Float>) {
             guard loadsDetailTiles, showsSatellite, !isFetchingDetail, position.y < detailMaxAltitude,
                   abs(referenceLatitude) > 0 || abs(referenceLongitude) > 0 else { return }
-            let center = SIMD2<Int>(
-                Int((Double(position.x) / detailCellSide).rounded()),
-                Int((Double(-position.z) / detailCellSide).rounded())
-            )
-            lastDetailCell = center
-            let now = ProcessInfo.processInfo.systemUptime
-            var cells: [SIMD2<Int>] = []
-            for dx in -1...1 {
-                for dy in -1...1 {
-                    let cell = SIMD2<Int>(center.x + dx, center.y + dy)
-                    if detailTiles[cell] != nil { continue }
-                    if let failedAt = detailFailures[cell], now - failedAt < 30 { continue }
-                    cells.append(cell)
-                }
-            }
-            guard !cells.isEmpty else { return }
-            cells.sort { abs($0.x - center.x) + abs($0.y - center.y) < abs($1.x - center.x) + abs($1.y - center.y) }
-
-            isFetchingDetail = true
-            let generation = detailGeneration
             let side = detailCellSide
-            let metersPerDegree = 111_320.0
+            let metersPerDegree = SatelliteTileCache.metersPerDegree
             let latitude = referenceLatitude
             let longitude = referenceLongitude
             let cosineLatitude = referenceCosineLatitude
+            // Tuiles de la grille géographique fixe (réutilisables d'un vol à l'autre, cache disque).
+            let aircraft = CLLocationCoordinate2D(
+                latitude: latitude + Double(-position.z) / metersPerDegree,
+                longitude: longitude + Double(position.x) / (metersPerDegree * cosineLatitude)
+            )
+            let center = SatelliteTileCache.cell(around: aircraft, columnOffset: 0, rowOffset: 0, side: side).key
+            lastDetailCell = center
+            let now = ProcessInfo.processInfo.systemUptime
+            var cells: [(key: SIMD2<Int>, coordinate: CLLocationCoordinate2D, east: Double, north: Double)] = []
+            for dx in -1...1 {
+                for dy in -1...1 {
+                    let cell = SatelliteTileCache.cell(around: aircraft, columnOffset: dx, rowOffset: dy, side: side)
+                    if detailTiles[cell.key] != nil { continue }
+                    if let failedAt = detailFailures[cell.key], now - failedAt < 30 { continue }
+                    cells.append((
+                        cell.key, cell.center,
+                        (cell.center.longitude - longitude) * metersPerDegree * cosineLatitude,
+                        (cell.center.latitude - latitude) * metersPerDegree
+                    ))
+                }
+            }
+            guard !cells.isEmpty else { return }
+            cells.sort { abs($0.key.x - center.x) + abs($0.key.y - center.y) < abs($1.key.x - center.x) + abs($1.key.y - center.y) }
+
+            isFetchingDetail = true
+            let generation = detailGeneration
             #if os(macOS)
             let pixels: CGFloat = 1_024
             #else
@@ -882,19 +982,13 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             detailTask = Task { [weak self] in
                 for cell in cells {
                     if Task.isCancelled { return }
-                    let tileCenter = CLLocationCoordinate2D(
-                        latitude: latitude + Double(cell.y) * side / metersPerDegree,
-                        longitude: longitude + Double(cell.x) * side / (metersPerDegree * cosineLatitude)
+                    let image = await SatelliteTileCache.image(
+                        center: cell.coordinate, side: side, pixels: Int(pixels)
                     )
-                    let options = MKMapSnapshotter.Options()
-                    options.region = MKCoordinateRegion(
-                        center: tileCenter, latitudinalMeters: side, longitudinalMeters: side
-                    )
-                    options.mapType = .satellite
-                    options.size = CGSize(width: pixels, height: pixels)
-                    let snapshot = try? await MKMapSnapshotter(options: options).start()
                     if Task.isCancelled { return }
-                    self?.finishDetailTile(snapshot?.image, cell: cell, generation: generation)
+                    self?.finishDetailTile(
+                        image, cell: cell.key, east: cell.east, north: cell.north, generation: generation
+                    )
                 }
                 self?.finishDetailFetch(generation: generation)
             }
@@ -907,7 +1001,9 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             isFetchingDetail = false
         }
 
-        private func finishDetailTile(_ image: PlatformImage?, cell: SIMD2<Int>, generation: Int) {
+        private func finishDetailTile(
+            _ image: PlatformImage?, cell: SIMD2<Int>, east: Double, north: Double, generation: Int
+        ) {
             lock.lock()
             defer { lock.unlock() }
             guard generation == detailGeneration else { return }
@@ -935,7 +1031,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             let tile = SCNNode(geometry: plane)
             tile.renderingOrder = -1
             // `detailNode` est couché à plat comme `satelliteNode` : x = est, y local = nord.
-            tile.simdPosition = SIMD3<Float>(Float(Double(cell.x) * detailCellSide), Float(Double(cell.y) * detailCellSide), 0)
+            tile.simdPosition = SIMD3<Float>(Float(east), Float(north), 0)
             detailNode.addChildNode(tile)
             detailTiles[cell] = tile
             detailFailures[cell] = nil
@@ -1239,7 +1335,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             let player = player
             let mountingPitch = mountingPitch
             let isInverted = isInverted
-            let preset = preset
+            let selectedPreset = preset
             let snapRequested = needsCameraSnap
             needsCameraSnap = false
 
@@ -1249,6 +1345,33 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
 
             let wallDelta = lastRenderTime.map { Float(max(0, min(0.1, time - $0))) } ?? 0
             lastRenderTime = time
+
+            // Mode cyclique : toutes les 5 s, un autre cadrage tiré au hasard ; la caméra glisse de l'un
+            // à l'autre (voir `blendCameraTransition`).
+            var preset = selectedPreset
+            if selectedPreset == .cyclic {
+                if nextCyclicSwitch == 0 {
+                    nextCyclicSwitch = time + Self.cyclicInterval
+                } else if time >= nextCyclicSwitch {
+                    cyclicPreset = ChaseCam3DPreset.cyclicCandidates.filter { $0 != cyclicPreset }.randomElement() ?? .dynamic
+                    nextCyclicSwitch = time + Self.cyclicInterval
+                }
+                preset = cyclicPreset
+            }
+            if preset != lastEffectivePreset {
+                if lastEffectivePreset != nil, !snapRequested, let camera = cameraNode.camera {
+                    // Pose de départ exprimée par rapport à l'avion (qui, lui, avance) : le point visé est
+                    // celui de l'axe optique le plus proche de l'avion, donc l'avion reste au centre.
+                    let previousAircraft = aircraft.simdPosition
+                    let pose = cameraRelativePose(aircraftPosition: previousAircraft)
+                    transitionFrom = (pose.position, pose.target, pose.up, camera.fieldOfView)
+                    transitionStart = time
+                    snapForPresetChange = true
+                } else {
+                    transitionFrom = nil
+                }
+                lastEffectivePreset = preset
+            }
 
             // Saut dans la vidéo : le décalage de cap a dérivé et la caméra doit se recaler.
             var snap = snapRequested
@@ -1305,8 +1428,11 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
                 orientation: orientation,
                 preset: preset,
                 deltaTime: wallDelta,
-                snap: snap
+                snap: snap || snapForPresetChange
             )
+            snapForPresetChange = false
+            blendCameraTransition(at: time, aircraftPosition: position)
+            persistOrbitIfNeeded()
             if timeChanged, abs(seconds - lastTrailSeconds) >= 0.1 {
                 lastTrailSeconds = seconds
                 updateTrail(
@@ -1320,6 +1446,55 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
         }
 
         // MARK: - Caméra de poursuite
+
+        /// Enregistre l'orbite de l'incrustation quand elle change (hors geste en cours). L'azimut et
+        /// l'élévation ne sont conservés que si l'angle est verrouillé : sinon ils se résorbent d'eux-mêmes.
+        private func persistOrbitIfNeeded() {
+            guard isInset, !isDragging, !isPinching else { return }
+            let value = SIMD3<Float>(locksOrbit ? orbitYaw : 0, locksOrbit ? orbitPitch : 0, orbitZoom)
+            guard simd_distance(value, savedOrbit) > 0.0005 else { return }
+            savedOrbit = value
+            UserDefaults.standard.set([Double(value.x), Double(value.y), Double(value.z)], forKey: Self.orbitKey)
+        }
+
+        /// Pendant la transition entre deux cadrages, fait glisser la caméra de sa dernière pose vers la
+        /// pose du nouveau cadrage (qui continue de suivre l'avion).
+        private func blendCameraTransition(at time: TimeInterval, aircraftPosition: SIMD3<Float>) {
+            guard let from = transitionFrom, let camera = cameraNode.camera else { return }
+            let progress = Float((time - transitionStart) / Self.transitionDuration)
+            guard progress < 1 else {
+                transitionFrom = nil
+                return
+            }
+            // Lissage « smootherstep » : départ et arrivée sans à-coup de vitesse.
+            let eased = progress * progress * progress * (progress * (progress * 6 - 15) + 10)
+            let weight = SIMD3<Float>(repeating: eased)
+            let destination = cameraRelativePose(aircraftPosition: aircraftPosition)
+            let up = simd_mix(from.up, destination.up, weight)
+            cameraNode.simdPosition = aircraftPosition + simd_mix(from.position, destination.position, weight)
+            cameraNode.simdLook(
+                at: aircraftPosition + simd_mix(from.target, destination.target, weight),
+                up: simd_length(up) > 0.01 ? simd_normalize(up) : destination.up,
+                localFront: SIMD3<Float>(0, 0, -1)
+            )
+            camera.fieldOfView = from.fieldOfView + (camera.fieldOfView - from.fieldOfView) * CGFloat(eased)
+        }
+
+        /// Pose actuelle de la caméra par rapport à l'avion : position, point visé (sur l'axe optique, à la
+        /// hauteur de l'avion) et vecteur « haut ».
+        private func cameraRelativePose(
+            aircraftPosition: SIMD3<Float>
+        ) -> (position: SIMD3<Float>, target: SIMD3<Float>, up: SIMD3<Float>) {
+            let camera = cameraNode.simdPosition
+            let orientation = cameraNode.simdOrientation
+            let forward = orientation.act(SIMD3<Float>(0, 0, -1))
+            let distance = max(1, simd_dot(aircraftPosition - camera, forward))
+            return (
+                camera - aircraftPosition,
+                camera + forward * distance - aircraftPosition,
+                orientation.act(SIMD3<Float>(0, 1, 0))
+            )
+        }
 
         private func updateCamera(
             position: SIMD3<Float>,
@@ -1359,7 +1534,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             }
 
             if preset.isFixedToAircraft {
-                updateFixedCamera(position: position, orientation: orientation, preset: preset)
+                updateFixedCamera(position: position, orientation: orientation, preset: preset, deltaTime: deltaTime)
                 return
             }
             if let camera = cameraNode.camera, camera.zNear != 2 { camera.zNear = 2 }
@@ -1427,7 +1602,12 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
 
         /// Caméra liée à l'avion : position et visée définies dans le repère de l'avion
         /// (x = droite, y = haut, -z = nez), en unités du modèle avant mise à l'échelle.
-        private func updateFixedCamera(position: SIMD3<Float>, orientation: simd_quatf, preset: ChaseCam3DPreset) {
+        private func updateFixedCamera(
+            position: SIMD3<Float>,
+            orientation: simd_quatf,
+            preset: ChaseCam3DPreset,
+            deltaTime: Float
+        ) {
             let mount: SIMD3<Float>
             let target: SIMD3<Float>
             let fieldOfView: CGFloat
@@ -1437,6 +1617,21 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
                 mount = SIMD3<Float>(0, 1.15, 3.2)
                 target = SIMD3<Float>(0, 0.1, -6)
                 fieldOfView = 80
+            case .wingtipBack:
+                // Au large de l'aile gauche, reculé derrière l'avion, regard vers le fuselage.
+                mount = SIMD3<Float>(-4.6, 0.6, 9)
+                target = SIMD3<Float>(0, 0, -0.5)
+                fieldOfView = 60
+            case .wingtipFront:
+                // Au large de l'aile gauche, avancé devant l'avion, regard vers le fuselage.
+                mount = SIMD3<Float>(-4.6, 0.6, -9)
+                target = SIMD3<Float>(0, 0, 0.5)
+                fieldOfView = 60
+            case .front, .frontLevel:
+                // Loin devant le nez, légèrement au-dessus, regard vers l'avion.
+                mount = SIMD3<Float>(0, 2.5, -30)
+                target = SIMD3<Float>(0, 0, 0)
+                fieldOfView = 45
             default:
                 // Au large de l'aile gauche, regard à 90° de l'axe longitudinal (pile vers la droite),
                 // à la hauteur du fuselage : mêmes y et z pour la caméra et la cible.
@@ -1444,10 +1639,32 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
                 target = SIMD3<Float>(0, 0.1, 0)
                 fieldOfView = 70
             }
-            let up = orientation.act(SIMD3<Float>(0, 1, 0))
-            cameraNode.simdPosition = position + orientation.act(mount * modelScale)
+            // Souris / molette / pincement : le dispositif est orbité autour de l'avion, dans son repère.
+            if !isDragging && !isPinching && !locksOrbit {
+                let decay = exp(-deltaTime / 0.7)
+                orbitYaw *= decay
+                orbitPitch *= decay
+                if abs(orbitYaw) < 0.001 && abs(orbitPitch) < 0.001 {
+                    orbitYaw = 0
+                    orbitPitch = 0
+                }
+            }
+            let yAxis = SIMD3<Float>(0, 1, 0)
+            var orbit = simd_quatf(angle: -orbitYaw, axis: yAxis)
+            let pitchAxis = simd_cross(yAxis, mount)
+            if simd_length(pitchAxis) > 0.001 {
+                orbit = orbit * simd_quatf(angle: -orbitPitch, axis: simd_normalize(pitchAxis))
+            }
+            let zoom = exp(orbitZoom)
+            let orbitedMount = orbit.act(mount) * zoom
+            let orbitedTarget = orbit.act(target)
+
+            // « À plat » : le repère de la caméra ne suit que le cap de la trajectoire (ni tangage ni roulis).
+            let frame = preset == .frontLevel ? simd_quatf(angle: -chaseHeading, axis: yAxis) : orientation
+            let up = preset == .frontLevel ? yAxis : orientation.act(yAxis)
+            cameraNode.simdPosition = position + frame.act(orbitedMount * modelScale)
             cameraNode.simdLook(
-                at: position + orientation.act(target * modelScale),
+                at: position + frame.act(orbitedTarget * modelScale),
                 up: up,
                 localFront: SIMD3<Float>(0, 0, -1)
             )
@@ -1475,7 +1692,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             )
             groundShadow.simdPosition = SIMD3<Float>(position.x, 0.4, position.z)
             let height = max(0, position.y)
-            dropLine.isHidden = height < 1
+            dropLine.isHidden = !showsDropLine || height < 1
             dropLine.simdScale = SIMD3<Float>(1, max(height, 0.01), 1)
             dropLine.simdPosition = SIMD3<Float>(position.x, height / 2, position.z)
         }
@@ -1778,8 +1995,8 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             scene.background.contents = Self.skyImage() ?? Self.skyColor
             // Brouillard léger, de la teinte de l'horizon : il fond seulement le lointain dans le ciel.
             scene.fogColor = Self.horizonColor
-            scene.fogStartDistance = 5_000
-            scene.fogEndDistance = 14_000
+            scene.fogStartDistance = 9_000
+            scene.fogEndDistance = 50_000
             scene.fogDensityExponent = 1
 
             modelRoot.simdOrientation = simd_quatf(angle: -.pi / 2, axis: SIMD3<Float>(1, 0, 0))
@@ -1817,7 +2034,7 @@ private struct ChaseCam3DScene: PlatformViewRepresentable {
             let camera = SCNCamera()
             camera.fieldOfView = 60
             camera.zNear = 2
-            camera.zFar = 12_000
+            camera.zFar = 80_000
             cameraNode.camera = camera
             cameraNode.simdPosition = cameraOffset
             scene.rootNode.addChildNode(cameraNode)

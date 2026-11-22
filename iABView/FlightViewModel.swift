@@ -110,6 +110,8 @@ final class FlightViewModel {
     private(set) var secondaryMaximumAltitude = 0.0
     private(set) var secondaryMaximumSpeed = 0.0
     private(set) var isAudioMuted = false
+    /// Régime moteur déduit du son de `front.mp4` (nil tant que l'analyse n'est pas terminée).
+    private(set) var engineRPMTrack: EngineRPMTrack?
     private(set) var playbackCorrectionCount = 0
     /// Vrai si le bundle contient un `video360.mp4` lisible et équirectangulaire (rapport 2:1).
     private(set) var hasVideo360 = false
@@ -192,6 +194,116 @@ final class FlightViewModel {
         return samples[sampleIndex(at: min(duration, currentVideoTime))]
     }
 
+    /// Position de la caméra 360° du layout 5, verrouillée et enregistrée dans l'ABV (video360_view.json) ;
+    /// nil tant que la vue n'est pas verrouillée.
+    private(set) var hudCameraLock: Video360CameraState?
+    /// Incrémenté à l'ouverture d'un ABV et au recentrage : la vue 360° du HUD reprend alors la position
+    /// verrouillée (ou la vue de face).
+    private(set) var hudCameraRevision = 0
+
+    private static let hudCameraFileName = "video360_view.json"
+
+    private func loadHUDCameraLock() {
+        hudCameraLock = nil
+        if let bundleURL,
+           let data = try? Data(contentsOf: bundleURL.appendingPathComponent(Self.hudCameraFileName)),
+           let state = try? JSONDecoder().decode(Video360CameraState.self, from: data) {
+            hudCameraLock = state
+        }
+        hudCameraRevision += 1
+    }
+
+    /// Verrouille la vue 360° du HUD sur `state` et l'enregistre dans l'ABV.
+    func lockHUDCamera(_ state: Video360CameraState) {
+        hudCameraLock = state
+        guard let bundleURL else { return }
+        do {
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: bundleURL.appendingPathComponent(Self.hudCameraFileName), options: .atomic)
+        } catch {
+            errorMessage = "Impossible d’enregistrer la vue 360° : \(error.localizedDescription)"
+        }
+    }
+
+    func unlockHUDCamera() {
+        hudCameraLock = nil
+        guard let bundleURL else { return }
+        try? FileManager.default.removeItem(at: bundleURL.appendingPathComponent(Self.hudCameraFileName))
+    }
+
+    /// Décalage angulaire du centre du HUD par rapport à la vidéo (hud_offset.json dans l'ABV).
+    private(set) var hudOffset = HUDOffset()
+
+    private static let hudOffsetFileName = "hud_offset.json"
+
+    private func loadHUDOffset() {
+        hudOffset = HUDOffset()
+        guard let bundleURL,
+              let data = try? Data(contentsOf: bundleURL.appendingPathComponent(Self.hudOffsetFileName)),
+              let offset = try? JSONDecoder().decode(HUDOffset.self, from: data) else { return }
+        hudOffset = offset
+    }
+
+    /// Décale le centre du HUD de `right` degrés vers la droite et `up` degrés vers le haut (0 : recentre).
+    func nudgeHUDOffset(right: Double, up: Double) {
+        hudOffset = (right == 0 && up == 0)
+            ? HUDOffset()
+            : HUDOffset(right: hudOffset.right + right, up: hudOffset.up + up)
+        guard let bundleURL else { return }
+        let url = bundleURL.appendingPathComponent(Self.hudOffsetFileName)
+        if hudOffset == HUDOffset() {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        do {
+            try JSONEncoder().encode(hudOffset).write(to: url, options: .atomic)
+        } catch {
+            errorMessage = "Impossible d’enregistrer le décalage du HUD : \(error.localizedDescription)"
+        }
+    }
+
+    /// Remet la vue 360° du HUD de face.
+    func recenterHUDCamera() {
+        hudCameraRevision += 1
+    }
+
+    @ObservationIgnored
+    private var hudYawCache: (revision: Int, mountingPitch: Double, isInverted: Bool, value: Double)?
+
+    /// Décalage entre le cap des gyros et le cap vrai (radians), pour le HUD ; recalculé quand le vol ou le
+    /// calage change.
+    var hudYawOffset: Double {
+        if let cache = hudYawCache, cache.revision == samplesRevision,
+           cache.mountingPitch == mountingPitch, cache.isInverted == isCameraInverted {
+            return cache.value
+        }
+        let value = FlightSample.hudYawOffset(
+            samples: samples, mountingPitch: mountingPitch, isInverted: isCameraInverted
+        )
+        hudYawCache = (samplesRevision, mountingPitch, isCameraInverted, value)
+        return value
+    }
+
+    @ObservationIgnored
+    private var slipCache: (revision: Int, mountingPitch: Double, isInverted: Bool, series: SlipIndicator.Series)?
+
+    /// Bille de dérapage pour tout le vol ; recalculée quand le vol, la source d'attitude ou le calage change.
+    var slipSeries: SlipIndicator.Series {
+        if let cache = slipCache, cache.revision == samplesRevision,
+           cache.mountingPitch == mountingPitch, cache.isInverted == isCameraInverted {
+            return cache.series
+        }
+        let series = SlipIndicator.series(samples: samples, mountingPitch: mountingPitch, isInverted: isCameraInverted)
+        slipCache = (samplesRevision, mountingPitch, isCameraInverted, series)
+        return series
+    }
+
+    /// Position de la bille à l'instant affiché.
+    var currentSlip: SlipIndicator.Reading? {
+        let readings = slipSeries.readings
+        return readings.indices.contains(currentIndex) ? readings[currentIndex] : nil
+    }
+
     var currentSignedLoadFactor: Double {
         currentSample?.signedLoadFactor(mountingPitch: mountingPitch) ?? 0
     }
@@ -234,6 +346,27 @@ final class FlightViewModel {
 
     var currentTime: TimeInterval {
         currentSample?.elapsed ?? 0
+    }
+
+    /// Régime moteur (tr/min) à l'instant courant, nil si le moteur n'est pas détecté dans le son.
+    var currentEngineRPM: Double? {
+        engineRPMTrack?.rpm(at: currentTime)
+    }
+
+    /// Analyse le son de `front.mp4` en arrière-plan ; plus rapide que le temps réel.
+    private func loadEngineRPM() {
+        engineRPMTrack = nil
+        guard let bundleURL else { return }
+        let url = bundleURL.appendingPathComponent("front.mp4")
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let generation = loadGeneration
+        Task { [weak self] in
+            let track = try? await Task.detached(priority: .utility) {
+                try await EngineRPMAnalyzer.analyze(url: url)
+            }.value
+            guard let self, generation == self.loadGeneration else { return }
+            self.engineRPMTrack = track
+        }
     }
 
     var currentMETAR: String {
@@ -1210,6 +1343,8 @@ final class FlightViewModel {
         playbackCorrectionCount = 0
 
         loadGPSOffset()
+        loadHUDCameraLock()
+        loadHUDOffset()
         // GPS du .fgpx par défaut : le GPS principal s'il l'est déjà, sinon le GPS3.
         let fgpxRole = (try? String(contentsOf: bundle.url.appendingPathComponent("fgpx_gps_role.txt"), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1232,6 +1367,7 @@ final class FlightViewModel {
         backPlayer.isMuted = true
         player360.isMuted = true
         loadVideoSynchronization()
+        loadEngineRPM()
         validateVideo360()
         loadCalibration()
         // Le calage lu dans l'ABV est celui de Gyroflow ; avec l'attitude RaceBox par défaut, on prend le sien.
@@ -1269,7 +1405,10 @@ final class FlightViewModel {
             player.replaceCurrentItem(with: nil)
             return
         }
-        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        let item = AVPlayerItem(url: url)
+        // Pas d'audio spatial ni de suivi de la tête (AirPods) : le son reste en stéréo classique.
+        item.allowedAudioSpatializationFormats = []
+        player.replaceCurrentItem(with: item)
     }
 
     private func loadVideoSynchronization() {

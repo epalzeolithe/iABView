@@ -30,11 +30,15 @@ private typealias PlatformViewRepresentable = UIViewRepresentable
 // MARK: - Vue
 
 /// Chase cam du visualiseur .fgpx de RaceBoxStudio (layout 4) : caméra lissée sur la route sol, sans roulis,
-/// avion à l'échelle réelle évoluant à sa position GPS, traînées du centre et des bouts d'aile sur 15 s,
+/// avion à l'échelle réelle évoluant à sa position GPS, traînées du centre et des bouts d'aile sur 40 s,
 /// imagerie satellite au sol. Glisser = orbite, molette / pincement = zoom, double-clic = recentrer.
 struct RaceBoxChaseCam3DView: View {
     let model: FlightViewModel
-    @State private var showsSatellite = true
+    @AppStorage("cinemaShowsSatellite") private var showsSatellite = true
+    /// Orbite dynamique : la caméra change régulièrement d'angle, comme un plan de cinéma.
+    @AppStorage("cinemaDynamicOrbit") private var dynamicOrbit = true
+    /// Incrémenté par « Réinitialiser la caméra » : la scène remet alors l'orbite à zéro.
+    @State private var resetToken = 0
 
     var body: some View {
         RaceBoxChaseScene(
@@ -44,12 +48,22 @@ struct RaceBoxChaseCam3DView: View {
             modelURL: model.aircraftModelURL,
             mountingPitch: model.mountingPitch,
             isInverted: model.isCameraInverted,
-            showsSatellite: showsSatellite
+            showsSatellite: showsSatellite,
+            dynamicOrbit: dynamicOrbit,
+            resetToken: resetToken
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .topTrailing) {
             Menu {
                 Toggle("Vue satellite", isOn: $showsSatellite)
+                Toggle("Orbite dynamique", isOn: $dynamicOrbit)
+                Divider()
+                Button("Réinitialiser la caméra") {
+                    // Position (angle, zoom) et modes par défaut.
+                    resetToken += 1
+                    showsSatellite = true
+                    dynamicOrbit = true
+                }
             } label: {
                 Image(systemName: "ellipsis.circle.fill")
                     .font(.title3)
@@ -80,6 +94,8 @@ private struct RaceBoxChaseScene: PlatformViewRepresentable {
     let mountingPitch: Double
     let isInverted: Bool
     let showsSatellite: Bool
+    let dynamicOrbit: Bool
+    let resetToken: Int
 
     func makeCoordinator() -> RaceBoxChaseCoordinator { RaceBoxChaseCoordinator() }
 
@@ -127,7 +143,8 @@ private struct RaceBoxChaseScene: PlatformViewRepresentable {
         if !view.isPlaying { view.isPlaying = true }
         context.coordinator.configure(
             samples: samples, revision: samplesRevision, player: player, modelURL: modelURL,
-            mountingPitch: mountingPitch, isInverted: isInverted, showsSatellite: showsSatellite)
+            mountingPitch: mountingPitch, isInverted: isInverted, showsSatellite: showsSatellite,
+            dynamicOrbit: dynamicOrbit, resetToken: resetToken)
     }
 }
 
@@ -183,11 +200,15 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
     private var orbitYaw: Float = 0
     private var orbitPitch: Float = 0
     private var orbitZoom: Float = 0
+    private var isDynamicOrbit = false
+    private var lastResetToken = 0
+    private static let orbitKey = "cinemaOrbit"
+    /// Dernier (azimut, élévation, zoom) enregistré : l'orbite est retrouvée au lancement suivant.
+    private var savedOrbit = SIMD3<Float>.zero
 
     // Imagerie satellite : mosaïque générale + tuiles fines de 800 m autour de l'avion à basse altitude.
     private var satelliteEnabled = true
     private var satelliteCenter: CLLocationCoordinate2D?
-    private var satelliteSide = 0.0
     private var satelliteRevision = -1
     private var satelliteTask: Task<Void, Never>?
     private var hasSatelliteTiles = false
@@ -201,7 +222,7 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
     private static let modelScale: Float = 2
     /// Demi-envergure : 2,1 unités du modèle × l'échelle réelle.
     private static let wingHalfSpan: Float = 4.2
-    private static let trailDuration = 15.0
+    private static let trailDuration = 40.0
     private static let rungInterval = 0.25
     private static let chaseDistance: Float = 32
     private static let chaseElevation: Float = 14 * .pi / 180
@@ -210,6 +231,13 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
     private static let detailMaxAltitude: Float = 600
     private static let detailMaxTiles = 16
     private static let feetToMeters = 0.3048
+    /// Mosaïque satellite : tuiles de 6 km (MapKit ne charge l'imagerie complète que sur de petites emprises).
+    private static let satelliteTileSide = 6_000.0
+    #if os(macOS)
+    private static let satelliteGridSize = 7
+    #else
+    private static let satelliteGridSize = 5
+    #endif
 
     private static let centerColor = SIMD3<Float>(0xEB, 0x68, 0x34) / 255
     private static let leftColor = SIMD3<Float>(0xE3, 0x49, 0x48) / 255
@@ -219,6 +247,12 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
     override init() {
         super.init()
         configureScene()
+        if let saved = UserDefaults.standard.array(forKey: Self.orbitKey) as? [Double], saved.count == 3 {
+            orbitYaw = Float(saved[0])
+            orbitPitch = Float(saved[1])
+            orbitZoom = Float(saved[2])
+            savedOrbit = SIMD3(orbitYaw, orbitPitch, orbitZoom)
+        }
     }
 
     // MARK: Gestes
@@ -273,10 +307,17 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
 
     func configure(
         samples: [FlightSample], revision: Int, player: AVPlayer, modelURL: URL?,
-        mountingPitch: Double, isInverted: Bool, showsSatellite: Bool
+        mountingPitch: Double, isInverted: Bool, showsSatellite: Bool, dynamicOrbit: Bool, resetToken: Int
     ) {
         lock.lock()
         defer { lock.unlock() }
+        isDynamicOrbit = dynamicOrbit
+        if resetToken != lastResetToken {
+            lastResetToken = resetToken
+            orbitYaw = 0
+            orbitPitch = 0
+            orbitZoom = 0
+        }
         self.player = player
         loadModelIfNeeded(from: modelURL)
         let attitudeChanged = self.mountingPitch != mountingPitch || self.isInverted != isInverted
@@ -337,9 +378,8 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
 
         let lats = samples.map(\.latitude), lons = samples.map(\.longitude)
         if let minLat = lats.min(), let maxLat = lats.max(), let minLon = lons.min(), let maxLon = lons.max() {
-            let extent = max((maxLon - minLon) * metersPerDegreeLon, (maxLat - minLat) * metersPerDegreeLat)
-            // Mosaïque assez large pour garnir l'horizon, bornée pour garder une résolution exploitable.
-            satelliteSide = min(30_000, max(10_000, extent * 3))
+            // Mosaïque assez large pour que ses bords restent dans le brouillard (≈ 6 km par tuile, soit ≈ 6 m/pixel) ;
+            // le nombre de tuiles est borné par la mémoire (1 024 × 1 024 chacune).
             let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2)
             satelliteCenter = center
             let east = (center.longitude - originLongitude) * metersPerDegreeLon
@@ -395,6 +435,12 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
     func renderer(_ renderer: any SCNSceneRenderer, updateAtTime systemTime: TimeInterval) {
         lock.lock()
         defer { lock.unlock() }
+        // Orbite (angle, zoom) enregistrée dès qu'elle change.
+        let orbit = SIMD3<Float>(orbitYaw, orbitPitch, orbitZoom)
+        if simd_distance(orbit, savedOrbit) > 0.0005 {
+            savedOrbit = orbit
+            UserDefaults.standard.set([Double(orbit.x), Double(orbit.y), Double(orbit.z)], forKey: Self.orbitKey)
+        }
         guard let player, let first = samples.first, let last = samples.last, knotTimes.count > 1,
               orientations.count == samples.count else { return }
         let seconds = player.currentTime().seconds
@@ -429,7 +475,7 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
         SCNTransaction.begin()
         SCNTransaction.disableActions = true
         aircraft.simdOrientation = orientation
-        updateChase(position: position, velocity: velocity)
+        updateChase(position: position, velocity: velocity, time: t)
         updateTrailHead(position: position, orientation: orientation)
         SCNTransaction.commit()
 
@@ -440,7 +486,7 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
     }
 
     /// Place l'avion, suit sa route sol avec une caméra lissée sans roulis.
-    private func updateChase(position: SIMD3<Float>, velocity: SIMD3<Float>) {
+    private func updateChase(position: SIMD3<Float>, velocity: SIMD3<Float>, time: Double) {
         let now = ProcessInfo.processInfo.systemUptime
         let dt = Float(min(0.25, max(0, now - (lastChaseUptime ?? now))))
         lastChaseUptime = now
@@ -464,10 +510,12 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
             }
             hasChaseHeading = true
         }
-        let azimuth = chaseHeading + orbitYaw
-        let elevation = Self.chaseElevation + orbitPitch
+        // Orbite dynamique : plans successifs dérivés du temps du vol (déterministes, même après un saut).
+        let shot = isDynamicOrbit ? Self.dynamicShot(at: time) : (yaw: 0, pitch: 0, zoom: 0)
+        let azimuth = chaseHeading + orbitYaw + shot.yaw
+        let elevation = min(max(Self.chaseElevation + orbitPitch + shot.pitch, -0.2), 1.35)
         let back = SIMD3(-sin(azimuth) * cos(elevation), sin(elevation), cos(azimuth) * cos(elevation))
-        var desired = position + back * Self.chaseDistance * exp(orbitZoom)
+        var desired = position + back * Self.chaseDistance * exp(orbitZoom + shot.zoom)
         desired.y = max(desired.y, 2)   // jamais sous le sol
         if needsCameraSnap || simd_distance(desired, cameraPosition) > 120 {
             cameraPosition = desired
@@ -477,6 +525,36 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
         }
         chaseCamera.simdPosition = cameraPosition
         chaseCamera.simdLook(at: position, up: SIMD3(0, 1, 0), localFront: SIMD3(0, 0, -1))
+    }
+
+    // MARK: Orbite dynamique
+
+    /// Plans de cinéma : azimut de départ (rad), vitesse de rotation (rad/s), élévation (rad), zoom (log de la distance).
+    private static let shots: [(yaw: Float, rate: Float, pitch: Float, zoom: Float)] = [
+        (0.0, 0.10, 0.10, 0.0), (2.4, -0.12, 0.35, -0.2), (-1.2, 0.15, -0.05, -0.35),
+        (3.1, 0.08, 0.60, 0.2), (1.2, -0.10, 0.20, -0.5), (-2.2, 0.12, 0.45, 0.0),
+    ]
+    private static let shotDuration = 10.0
+    private static let shotBlend = 2.5
+
+    private static func shot(_ index: Int, local: Double) -> (yaw: Float, pitch: Float, zoom: Float) {
+        let count = shots.count
+        let s = shots[((index % count) + count) % count]
+        return (s.yaw + s.rate * Float(local), s.pitch, s.zoom)
+    }
+
+    /// Plan courant, fondu avec le précédent (qui continue sa rotation) au début de chaque plan pour éviter les à-coups.
+    private static func dynamicShot(at time: Double) -> (yaw: Float, pitch: Float, zoom: Float) {
+        let index = Int((time / shotDuration).rounded(.down))
+        let local = time - Double(index) * shotDuration
+        let current = shot(index, local: local)
+        guard local < shotBlend else { return current }
+        let previous = shot(index - 1, local: local + shotDuration)
+        let x = Float(local / shotBlend)
+        let w = x * x * (3 - 2 * x)
+        return (previous.yaw + (current.yaw - previous.yaw) * w,
+                previous.pitch + (current.pitch - previous.pitch) * w,
+                previous.zoom + (current.zoom - previous.zoom) * w)
     }
 
     // MARK: Traînées
@@ -512,8 +590,8 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
             vertices += [SCNVector3(from), SCNVector3(to)]
             colors += [color.x, color.y, color.z, alpha, color.x, color.y, color.z, alpha]
         }
-        // Au plus ≈ 150 points de ligne sur la fenêtre, quelle que soit la cadence du vol.
-        let stride = max(1, (upper - start) / 150)
+        // Au plus ≈ 300 points de ligne sur la fenêtre, quelle que soit la cadence du vol.
+        let stride = max(1, (upper - start) / 300)
         var previous: (center: SIMD3<Float>, left: SIMD3<Float>, right: SIMD3<Float>)?
         for k in start..<upper {
             let sample = samples[k]
@@ -603,37 +681,27 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
         satelliteRevision = revision
         let requestedRevision = revision
         let latitudeScale = metersPerDegreeLat, longitudeScale = metersPerDegreeLon
-        #if os(macOS)
-        let gridSize = 5
-        #else
-        let gridSize = 3
-        #endif
-        let tileSide = satelliteSide / Double(gridSize)
-        var offsets: [(east: Double, north: Double)] = []
-        for column in 0..<gridSize {
-            for row in 0..<gridSize {
-                offsets.append(((Double(column) - Double(gridSize - 1) / 2) * tileSide,
-                                (Double(row) - Double(gridSize - 1) / 2) * tileSide))
-            }
+        let gridSize = Self.satelliteGridSize
+        let tileSide = Self.satelliteTileSide
+        // Tuiles de la grille géographique fixe (réutilisables d'un vol à l'autre, cache disque),
+        // avec leur décalage est/nord en mètres par rapport au centre, du plus proche au plus lointain.
+        var offsets = SatelliteTileCache.mosaicTiles(around: center, side: tileSide, gridSize: gridSize).map { tile in
+            (
+                coordinate: tile,
+                east: (tile.longitude - center.longitude) * longitudeScale,
+                north: (tile.latitude - center.latitude) * latitudeScale
+            )
         }
         offsets.sort { hypot($0.east, $0.north) < hypot($1.east, $1.north) }
 
         satelliteTask = Task { @MainActor [weak self] in
             for offset in offsets {
                 if Task.isCancelled { return }
-                let options = MKMapSnapshotter.Options()
-                options.region = MKCoordinateRegion(
-                    center: CLLocationCoordinate2D(
-                        latitude: center.latitude + offset.north / latitudeScale,
-                        longitude: center.longitude + offset.east / longitudeScale),
-                    latitudinalMeters: tileSide, longitudinalMeters: tileSide)
-                options.mapType = .satellite
-                options.size = CGSize(width: 1_024, height: 1_024)
                 // Une tuile qui échoue laisse un trou sans bloquer les suivantes.
-                guard let snapshot = try? await MKMapSnapshotter(options: options).start(),
+                guard let image = await SatelliteTileCache.image(center: offset.coordinate, side: tileSide, pixels: 1_024),
                       !Task.isCancelled, let self, self.revision == requestedRevision else { continue }
                 let plane = SCNPlane(width: tileSide, height: tileSide)
-                plane.materials = [Self.tileMaterial(snapshot.image)]
+                plane.materials = [Self.tileMaterial(image)]
                 let tile = SCNNode(geometry: plane)
                 tile.renderingOrder = -2
                 tile.simdPosition = SIMD3(Float(offset.east), Float(offset.north), 0)
@@ -650,54 +718,55 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
         guard satelliteEnabled, satelliteCenter != nil, !isFetchingDetail,
               position.y < Self.detailMaxAltitude else { return }
         let side = Self.detailCellSide
-        let center = SIMD2<Int>(Int((Double(position.x) / side).rounded()), Int((Double(-position.z) / side).rounded()))
+        let originLatitude = originLatitude, originLongitude = originLongitude
+        let latitudeScale = metersPerDegreeLat, longitudeScale = metersPerDegreeLon
+        // Tuiles de la grille géographique fixe (réutilisables d'un vol à l'autre, cache disque).
+        let aircraft = CLLocationCoordinate2D(
+            latitude: originLatitude + Double(-position.z) / latitudeScale,
+            longitude: originLongitude + Double(position.x) / longitudeScale
+        )
+        let center = SatelliteTileCache.cell(around: aircraft, columnOffset: 0, rowOffset: 0, side: side).key
         lastDetailCell = center
         let now = ProcessInfo.processInfo.systemUptime
-        var cells: [SIMD2<Int>] = []
+        var cells: [(key: SIMD2<Int>, coordinate: CLLocationCoordinate2D, east: Double, north: Double)] = []
         for dx in -1...1 {
             for dy in -1...1 {
-                let cell = SIMD2(center.x + dx, center.y + dy)
-                if detailTiles[cell] != nil { continue }
-                if let failed = detailFailures[cell], now - failed < 30 { continue }
-                cells.append(cell)
+                let cell = SatelliteTileCache.cell(around: aircraft, columnOffset: dx, rowOffset: dy, side: side)
+                if detailTiles[cell.key] != nil { continue }
+                if let failed = detailFailures[cell.key], now - failed < 30 { continue }
+                cells.append((
+                    cell.key, cell.center,
+                    (cell.center.longitude - originLongitude) * longitudeScale,
+                    (cell.center.latitude - originLatitude) * latitudeScale
+                ))
             }
         }
         guard !cells.isEmpty else { return }
-        cells.sort { abs($0.x - center.x) + abs($0.y - center.y) < abs($1.x - center.x) + abs($1.y - center.y) }
+        cells.sort { abs($0.key.x - center.x) + abs($0.key.y - center.y) < abs($1.key.x - center.x) + abs($1.key.y - center.y) }
         isFetchingDetail = true
         let generation = detailGeneration
-        let originLatitude = originLatitude, originLongitude = originLongitude
-        let latitudeScale = metersPerDegreeLat, longitudeScale = metersPerDegreeLon
         detailNode.simdPosition = SIMD3(0, -0.05, 0)
         detailTask = Task { @MainActor [weak self] in
             for cell in cells {
                 if Task.isCancelled { return }
-                let options = MKMapSnapshotter.Options()
-                options.region = MKCoordinateRegion(
-                    center: CLLocationCoordinate2D(
-                        latitude: originLatitude + Double(cell.y) * side / latitudeScale,
-                        longitude: originLongitude + Double(cell.x) * side / longitudeScale),
-                    latitudinalMeters: side, longitudinalMeters: side)
-                options.mapType = .satellite
-                options.size = CGSize(width: 1_024, height: 1_024)
-                let snapshot = try? await MKMapSnapshotter(options: options).start()
+                let image = await SatelliteTileCache.image(center: cell.coordinate, side: side, pixels: 1_024)
                 guard !Task.isCancelled, let self, self.detailGeneration == generation else { return }
-                guard let snapshot else {
-                    self.detailFailures[cell] = ProcessInfo.processInfo.systemUptime
+                guard let image else {
+                    self.detailFailures[cell.key] = ProcessInfo.processInfo.systemUptime
                     continue
                 }
                 let plane = SCNPlane(width: side, height: side)
-                let material = Self.tileMaterial(snapshot.image)
+                let material = Self.tileMaterial(image)
                 // Par-dessus la mosaïque, sans test de profondeur : pas de scintillement au loin.
                 material.readsFromDepthBuffer = false
                 material.writesToDepthBuffer = false
                 plane.materials = [material]
                 let tile = SCNNode(geometry: plane)
                 tile.renderingOrder = -1
-                tile.simdPosition = SIMD3(Float(Double(cell.x) * side), Float(Double(cell.y) * side), 0)
+                tile.simdPosition = SIMD3(Float(cell.east), Float(cell.north), 0)
                 self.detailNode.addChildNode(tile)
-                self.detailTiles[cell] = tile
-                self.detailFailures[cell] = nil
+                self.detailTiles[cell.key] = tile
+                self.detailFailures[cell.key] = nil
                 // Garde les tuiles les plus proches de l'avion pour borner la mémoire.
                 while self.detailTiles.count > Self.detailMaxTiles {
                     guard let farthest = self.detailTiles.keys.max(by: {
@@ -715,9 +784,10 @@ private final class RaceBoxChaseCoordinator: NSObject, SCNSceneRendererDelegate 
     // MARK: Scène
 
     private func configureScene() {
-        scene.background.contents = Self.skyColor
-        // Le sol se fond dans le ciel au loin : un horizon net, à la bonne hauteur.
-        scene.fogColor = Self.skyColor
+        // Même ciel dégradé que la chase cam (layout 2), plus clair vers l'horizon.
+        scene.background.contents = ChaseCamSky.image ?? Self.skyColor
+        // Le sol se fond dans la teinte de l'horizon au loin : un horizon net, à la bonne hauteur.
+        scene.fogColor = ChaseCamSky.horizonColor
         scene.fogStartDistance = 9_000
         scene.fogEndDistance = 50_000
 

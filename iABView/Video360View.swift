@@ -51,6 +51,19 @@ enum Video360Projection: String, CaseIterable, Identifiable {
     }
 }
 
+/// Orientation et champ de vision de la caméra 360° (degrés) ; enregistrés dans l'ABV quand la vue est verrouillée.
+struct Video360CameraState: Equatable, Codable, Sendable {
+    var yaw = 0.0
+    var pitch = 0.0
+    var fieldOfView = Double(Video360Projection.standard.defaultFieldOfView)
+}
+
+/// Position de caméra à appliquer : rejouée chaque fois que `revision` change.
+struct Video360CameraRestore: Equatable {
+    var state: Video360CameraState
+    var revision: Int
+}
+
 /// Lecture de `video360.mp4` (équirectangulaire) projetée sur l'intérieur d'une sphère SceneKit.
 /// Glisser oriente la caméra ; molette, pincement ou trackpad règlent le champ de vision ;
 /// double-clic (double-tap) revient à la vue initiale.
@@ -65,6 +78,10 @@ struct Video360View: PlatformViewRepresentable {
     var projection: Video360Projection = .fisheye
     /// Appelé quand le champ de vision change (molette, pincement, réinitialisation).
     var onFieldOfViewChange: (CGFloat) -> Void = { _ in }
+    /// Position de caméra imposée : appliquée chaque fois que `revision` change (et à la création de la vue).
+    var cameraRestore: Video360CameraRestore?
+    /// Appelé à chaque changement de lacet, tangage ou champ de vision (HUD conforme à l'image).
+    var onCameraChange: (Video360CameraState) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(initialYaw: initialYaw, presetRevision: yawPreset?.revision ?? 0)
@@ -80,8 +97,10 @@ struct Video360View: PlatformViewRepresentable {
 
     func updateNSView(_ view: SCNView, context: Context) {
         context.coordinator.onFieldOfViewChange = onFieldOfViewChange
+        context.coordinator.onCameraChange = onCameraChange
         context.coordinator.apply(yawPreset)
         context.coordinator.setProjection(projection)
+        context.coordinator.apply(cameraRestore)
         context.coordinator.setPlayer(player)
         context.coordinator.setDynamicOffset(dynamicOffset)
     }
@@ -95,8 +114,10 @@ struct Video360View: PlatformViewRepresentable {
 
     func updateUIView(_ view: SCNView, context: Context) {
         context.coordinator.onFieldOfViewChange = onFieldOfViewChange
+        context.coordinator.onCameraChange = onCameraChange
         context.coordinator.apply(yawPreset)
         context.coordinator.setProjection(projection)
+        context.coordinator.apply(cameraRestore)
         context.coordinator.setPlayer(player)
         context.coordinator.setDynamicOffset(dynamicOffset)
     }
@@ -115,7 +136,9 @@ struct Video360View: PlatformViewRepresentable {
         view.rendersContinuously = true
         view.isPlaying = true
         context.coordinator.onFieldOfViewChange = onFieldOfViewChange
+        context.coordinator.onCameraChange = onCameraChange
         context.coordinator.setProjection(projection)
+        context.coordinator.apply(cameraRestore)
         context.coordinator.setPlayer(player)
         context.coordinator.setDynamicOffset(dynamicOffset)
     }
@@ -146,6 +169,9 @@ struct Video360View: PlatformViewRepresentable {
         private var pitch: CGFloat = 0
         private(set) var fieldOfView = Coordinator.defaultFieldOfView
         var onFieldOfViewChange: (CGFloat) -> Void = { _ in }
+        var onCameraChange: (Video360CameraState) -> Void = { _ in }
+        /// Dernière position imposée appliquée (-1 : aucune).
+        private var restoreRevision = -1
         #if os(iOS)
         private var pinchStartFieldOfView = Coordinator.defaultFieldOfView
         #endif
@@ -184,6 +210,9 @@ struct Video360View: PlatformViewRepresentable {
             camera.zNear = 0.1
             camera.zFar = 50
             camera.fieldOfView = fieldOfView
+            // Le champ de vision est toujours horizontal (par défaut SceneKit le mesure à la verticale, ce qui
+            // donnait une vue plus étroite en mode « standard » qu'après un changement de projection).
+            camera.projectionDirection = .horizontal
             cameraNode.camera = camera
             // Nœuds imbriqués pour que lacet, tangage et décalage dynamique ne se mélangent pas.
             dynamicNode.addChildNode(cameraNode)
@@ -256,6 +285,23 @@ struct Video360View: PlatformViewRepresentable {
             fieldOfView = min(Self.fieldOfViewRange.upperBound, max(Self.fieldOfViewRange.lowerBound, value))
             cameraNode.camera?.fieldOfView = fieldOfView
             onFieldOfViewChange(fieldOfView)
+            notifyCameraChange()
+        }
+
+        /// Impose lacet, tangage et champ de vision (position enregistrée dans l'ABV).
+        func apply(_ restore: Video360CameraRestore?) {
+            guard let restore, restore.revision != restoreRevision else { return }
+            restoreRevision = restore.revision
+            yaw = CGFloat(restore.state.yaw)
+            pitch = min(89, max(-89, CGFloat(restore.state.pitch)))
+            setFieldOfView(CGFloat(restore.state.fieldOfView))
+            applyOrientation()
+        }
+
+        /// Prévient le HUD, hors de la passe SwiftUI en cours (la vue peut être mise à jour pendant un rendu).
+        private func notifyCameraChange() {
+            let state = Video360CameraState(yaw: Double(yaw), pitch: Double(pitch), fieldOfView: Double(fieldOfView))
+            DispatchQueue.main.async { [weak self] in self?.onCameraChange(state) }
         }
 
         func apply(_ preset: Video360YawPreset?) {
@@ -293,6 +339,7 @@ struct Video360View: PlatformViewRepresentable {
         private func applyOrientation() {
             yawNode.eulerAngles = SCNVector3(0, yaw * .pi / 180, 0)
             cameraNode.eulerAngles = SCNVector3(pitch * .pi / 180, 0, 0)
+            notifyCameraChange()
         }
 
         #if os(iOS)

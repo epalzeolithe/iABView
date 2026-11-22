@@ -50,6 +50,16 @@ struct VideoPane: View {
     var video360YawPreset: Video360YawPreset?
     /// Incrustation de petite taille (layout 2) : les données de vol sont réduites pour tenir dans le cadre.
     var isCompact = false
+    /// Vue 360° verrouillée : ni orientation ni zoom à la souris.
+    var isVideo360Locked = false
+    /// Coin imposé pour l'indicateur FOV ; par défaut il évite les mesures incrustées.
+    var fieldOfViewAlignment: Alignment?
+    /// Affiche le régime moteur estimé (`engineRPM`) sous le FOV.
+    var showsEngineRPM = false
+    var engineRPM: Double?
+    /// Position de caméra 360° imposée (position enregistrée dans l'ABV) et suivi de la caméra (HUD).
+    var video360CameraRestore: Video360CameraRestore?
+    var onVideo360CameraChange: (Video360CameraState) -> Void = { _ in }
     @State private var video360FieldOfView = Video360View.Coordinator.defaultFieldOfView
     @AppStorage(Video360Projection.storageKey) private var video360Projection = Video360Projection.fisheye
 
@@ -62,23 +72,25 @@ struct VideoPane: View {
                     dynamicOffset: video360Offset,
                     yawPreset: video360YawPreset,
                     projection: video360Projection,
-                    onFieldOfViewChange: { video360FieldOfView = $0 }
+                    onFieldOfViewChange: { video360FieldOfView = $0 },
+                    cameraRestore: video360CameraRestore,
+                    onCameraChange: onVideo360CameraChange
                 )
                 .background(.black)
-
-                Text("FOV \(Int(video360FieldOfView.rounded()))°")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
-                    // En bas à gauche se trouvent les mesures incrustées de la vidéo de gauche.
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: showsFlightData ? .topTrailing : .bottomLeading)
-                    .padding(8)
-                    .allowsHitTesting(false)
+                .allowsHitTesting(!isVideo360Locked)
             } else {
                 PlayerSurface(player: player)
                     .background(.black)
+            }
+
+            if isVideo360 && !isVideo360Locked {
+                readoutBadge("FOV \(Int(video360FieldOfView.rounded()))°")
+                    // En bas à gauche se trouvent les mesures incrustées de la vidéo de gauche.
+                    .frame(
+                        maxWidth: .infinity, maxHeight: .infinity,
+                        alignment: fieldOfViewAlignment ?? (showsFlightData ? .topTrailing : .bottomLeading))
+                    .padding(8)
+                    .allowsHitTesting(false)
             }
 
             if overlayStyle == .headingOnly {
@@ -113,13 +125,24 @@ struct VideoPane: View {
                         sample: flightSample,
                         mountingPitch: mountingPitch,
                         isCameraInverted: isCameraInverted,
-                        scalesToFit: isCompact
+                        scalesToFit: isCompact,
+                        showsEngineRPM: showsEngineRPM,
+                        engineRPM: engineRPM
                     )
                 }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 3))
         .accessibilityLabel(title)
+    }
+
+    private func readoutBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 5))
     }
 }
 
@@ -235,6 +258,9 @@ struct FlightVideoDataOverlay: View {
     let isCameraInverted: Bool
     /// Réduit toute l'incrustation (polices, cadrans) proportionnellement à la largeur disponible.
     var scalesToFit = false
+    /// Régime moteur estimé par le son, affiché à droite de la GS.
+    var showsEngineRPM = false
+    var engineRPM: Double?
 
     /// Largeur à laquelle l'incrustation est conçue (cadran de 270 pt et mesures de chaque côté).
     private static let designWidth: CGFloat = 640
@@ -273,7 +299,12 @@ struct FlightVideoDataOverlay: View {
                         metric("△", value: aerobaticAxisDeviation, unit: "°")
                             .accessibilityLabel("Écart d’axe")
                         metric("IAS", value: sample.indicatedAirspeed, unit: "km/h")
-                        metric("GS", value: sample.speed, unit: "km/h")
+                        HStack(alignment: .bottom, spacing: 4) {
+                            metric("GS", value: sample.speed, unit: "km/h")
+                            if showsEngineRPM {
+                                engineRPMMetric
+                            }
+                        }
                     }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -323,6 +354,22 @@ struct FlightVideoDataOverlay: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             Text(verbatim: "\(formattedValue) \(unit)")
+                .font(.caption.monospacedDigit().bold())
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 6))
+        .foregroundStyle(.white)
+    }
+
+    private var engineRPMMetric: some View {
+        let text = engineRPM.map { "\(Int($0.rounded())) tr/min" } ?? "— tr/min"
+
+        return VStack(spacing: 0) {
+            Text("RPM")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(verbatim: text)
                 .font(.caption.monospacedDigit().bold())
         }
         .padding(.horizontal, 7)

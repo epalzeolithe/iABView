@@ -148,6 +148,42 @@ struct FlightSample: Identifiable, Sendable {
         return Attitude(roll: roll, pitch: pitch)
     }
 
+    // MARK: - HUD
+
+    /// Orientation du repère caméra (x droite, y axe optique, z haut) dans le monde (z haut), sans correction de
+    /// calage : c'est le repère dans lequel est filmée la vidéo.
+    nonisolated func cameraOrientation(isInverted: Bool) -> simd_quatd {
+        correctedOrientation(mountingPitch: 0, isInverted: isInverted)
+    }
+
+    /// Direction du nez de l'avion dans le monde (z haut).
+    nonisolated func noseDirection(mountingPitch: Double, isInverted: Bool) -> SIMD3<Double> {
+        correctedOrientation(mountingPitch: mountingPitch, isInverted: isInverted).act(SIMD3<Double>(0, 1, 0))
+    }
+
+    /// Cap du nez dans le repère des gyros (radians, sens horaire) : il diffère du cap vrai d'un décalage
+    /// quasi constant sur le vol (voir `hudYawOffset`).
+    nonisolated func gyroNoseHeading(mountingPitch: Double, isInverted: Bool) -> Double {
+        let nose = noseDirection(mountingPitch: mountingPitch, isInverted: isInverted)
+        return atan2(nose.x, nose.y)
+    }
+
+    /// Décalage (radians) entre le cap des gyros et le cap vrai : moyenne circulaire de (route GPS − cap gyro)
+    /// en vol stabilisé (vitesse élevée, faibles inclinaison et assiette), où la dérive est faible.
+    nonisolated static func hudYawOffset(samples: [FlightSample], mountingPitch: Double, isInverted: Bool) -> Double {
+        var sine = 0.0
+        var cosine = 0.0
+        for sample in samples where sample.speed > 90 {
+            let attitude = sample.attitude(mountingPitch: mountingPitch, isInverted: isInverted)
+            guard abs(attitude.roll) < 20, abs(attitude.pitch) < 20 else { continue }
+            let difference = sample.heading * .pi / 180
+                - sample.gyroNoseHeading(mountingPitch: mountingPitch, isInverted: isInverted)
+            sine += sin(difference)
+            cosine += cos(difference)
+        }
+        return atan2(sine, cosine)
+    }
+
     nonisolated private func correctedOrientation(
         mountingPitch: Double,
         isInverted: Bool

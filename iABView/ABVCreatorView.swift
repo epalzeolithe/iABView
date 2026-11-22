@@ -15,8 +15,8 @@ struct ABVCreatorView: View {
     @AppStorage(ABVHighResolution.storageKey) private var highResolution = false
     @AppStorage(ABVExport360.storageKey) private var export360 = false
     @AppStorage(ABVIncludeInsv.storageKey) private var includeInsv = false
-    @AppStorage(ABVGPSSatellites.storageKey) private var gpsSatellites = true
     @AppStorage(ABVFGPXOptions.primaryGPSKey) private var fgpxPrimaryGPS = false
+    @AppStorage("ABVCreator.overwriteExisting") private var overwriteExisting = false
     @State private var gyroflowTestResult: (succeeded: Bool, message: String)?
     @AppStorage(ABVGyroflowBinary.storageKey) private var gyroflowCustomPath = ""
 
@@ -255,6 +255,11 @@ struct ABVCreatorView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if let alignment = model.lastFGPXAlignment {
+                    Text(alignment)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         case .failed(let message):
@@ -301,11 +306,11 @@ struct ABVCreatorView: View {
                 Toggle("Export vidéo 360°", isOn: $export360)
                     .help("Génère en plus video360.mp4 (équirectangulaire 3840×1920, sans son) dans le fichier ABV, pour l'incruster plus tard dans l'app et y orienter la caméra. Allonge la conversion.")
 
+                Toggle("Écraser les fichiers existants", isOn: $overwriteExisting)
+                    .help("Si l'ABV de destination existe déjà, supprime aussi ses vidéos converties, ses favoris, son décalage GPS et son calage avant de tout régénérer. Sans cette option, ils sont conservés. Une confirmation est toujours demandée.")
+
                 Toggle("Inclure les .insv", isOn: $includeInsv)
                     .help("Copie les fichiers .insv d'origine dans l'ABV (sous-dossier insv). Le viewer en tire directement la vue 360° (double fisheye), sans export équirectangulaire : le fichier ABV grossit de la taille des .insv.")
-
-                Toggle("Nombre de satellites GPS", isOn: $gpsSatellites)
-                    .help("Importe le nombre de satellites quand le journal GPS le renseigne et l'ajoute (colonne gps_sats) à merged_data.csv, pour l'afficher dans l'encart de statistiques.")
 
                 // Sans GPX ni GNS3000, le RaceBox est de toute façon le GPS principal : l'option n'a de sens qu'avec les deux.
                 if model.sources.contains(where: { $0.kind == .fgpx })
@@ -514,70 +519,30 @@ struct ABVCreatorView: View {
             model.create(at: url)
             return
         }
-        // Un fichier de favoris existant peut être conservé (sauf en aperçu, qui ne produit pas de favoris).
+        // Par défaut, tout ce que contient déjà l'ABV (vidéos converties, favoris, décalage GPS, calage) est conservé ;
+        // seules les données sont régénérées. L'option « Écraser les fichiers existants » supprime tout.
+        // Dans les deux cas, une confirmation est toujours demandée.
+        let keepExisting = !overwriteExisting
+        let hasVideo = !model.isPreview && model.hasConvertedVideo(at: finalURL)
         let hasBookmarks = !model.isPreview && model.hasBookmarks(at: finalURL)
-        let hasGPSOffset = model.hasGPSOffset(at: finalURL)
-
         let alert = NSAlert()
         alert.alertStyle = .warning
-        if !model.isPreview, model.hasConvertedVideo(at: finalURL) {
-            alert.messageText = "Le fichier « \(finalURL.lastPathComponent) » contient déjà une conversion vidéo."
-            alert.informativeText = "Conserver la vidéo existante (seules les données sont régénérées) ou tout écraser et reconvertir ?"
-            alert.addButton(withTitle: "Garder la vidéo")
-            alert.addButton(withTitle: "Tout écraser")
-            alert.addButton(withTitle: "Annuler")
-            let choice = alert.runModal()
-            guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
-            guard let keepBookmarks = askKeepBookmarks(hasBookmarks, name: finalURL.lastPathComponent) else { return }
-            guard let keepGPSOffset = askKeepGPSOffset(hasGPSOffset, name: finalURL.lastPathComponent) else { return }
-            model.create(
-                at: url, overwrite: true, keepVideo: choice == .alertFirstButtonReturn,
-                keepBookmarks: keepBookmarks, keepGPSOffset: keepGPSOffset
-            )
-            return
-        }
         alert.messageText = "Le fichier « \(finalURL.lastPathComponent) » existe déjà."
-        alert.informativeText = "Voulez-vous le remplacer ? Cette action est irréversible."
-        alert.addButton(withTitle: "Remplacer")
+        if keepExisting {
+            alert.informativeText = "Les fichiers existants (vidéos converties, favoris, décalage GPS, calage) seront conservés ; seules les données (merged_data.csv, METAR…) seront régénérées."
+            alert.addButton(withTitle: "Continuer")
+        } else {
+            alert.informativeText = "L'option « Écraser les fichiers existants » est cochée : les vidéos converties, les favoris, le décalage GPS et le calage seront supprimés, puis tout sera régénéré. Cette action est irréversible."
+            alert.addButton(withTitle: "Tout écraser")
+        }
         alert.addButton(withTitle: "Annuler")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        guard let keepBookmarks = askKeepBookmarks(hasBookmarks, name: finalURL.lastPathComponent) else { return }
-        guard let keepGPSOffset = askKeepGPSOffset(hasGPSOffset, name: finalURL.lastPathComponent) else { return }
-        model.create(at: url, overwrite: true, keepBookmarks: keepBookmarks, keepGPSOffset: keepGPSOffset)
-    }
-
-    /// Propose de conserver les favoris existants. Renvoie nil si l'utilisateur annule.
-    private func askKeepBookmarks(_ hasBookmarks: Bool, name: String) -> Bool? {
-        guard hasBookmarks else { return false }
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "Le fichier « \(name) » contient des favoris."
-        alert.informativeText = "Voulez-vous conserver les favoris existants (bookmark.csv) ?"
-        alert.addButton(withTitle: "Garder les favoris")
-        alert.addButton(withTitle: "Ne pas les garder")
-        alert.addButton(withTitle: "Annuler")
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return true
-        case .alertSecondButtonReturn: return false
-        default: return nil
-        }
-    }
-
-    /// Propose de conserver l'avance GPS existante. Renvoie nil si l'utilisateur annule.
-    private func askKeepGPSOffset(_ hasGPSOffset: Bool, name: String) -> Bool? {
-        guard hasGPSOffset else { return false }
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "Le fichier « \(name) » contient une avance GPS."
-        alert.informativeText = "Voulez-vous conserver l'avance GPS existante (gps_offset.txt) ou la réinitialiser ?"
-        alert.addButton(withTitle: "Garder l'avance GPS")
-        alert.addButton(withTitle: "Réinitialiser")
-        alert.addButton(withTitle: "Annuler")
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return true
-        case .alertSecondButtonReturn: return false
-        default: return nil
-        }
+        model.create(
+            at: url, overwrite: true,
+            keepVideo: keepExisting && hasVideo,
+            keepBookmarks: keepExisting && hasBookmarks,
+            keepGPSOffset: keepExisting
+        )
     }
 
     private func icon(for kind: ABVSourceFile.Kind) -> String {
