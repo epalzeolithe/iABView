@@ -70,6 +70,8 @@ struct FlightHUDView: View {
     var projection: Video360Projection = .standard
     /// Décalage du centre du HUD par rapport à la vidéo (symboles conformes seulement).
     var offset = HUDOffset()
+    /// Régime moteur estimé par le son, affiché sous la bande de vitesse ; rien tant qu'il est inconnu.
+    var engineRPM: Double?
 
     var body: some View {
         Canvas { context, size in
@@ -77,7 +79,7 @@ struct FlightHUDView: View {
             let renderer = FlightHUDRenderer(
                 sample: sample, mountingPitch: mountingPitch, isInverted: isCameraInverted,
                 yawOffset: yawOffset, signedLoadFactor: signedLoadFactor,
-                camera: camera, projection: projection, offset: offset, size: size
+                camera: camera, projection: projection, offset: offset, engineRPM: engineRPM, size: size
             )
             context.drawLayer { layer in
                 // Liseré sombre autour de tous les tracés : lisible sur ciel clair comme sur sol sombre.
@@ -94,6 +96,7 @@ struct FlightHUDView: View {
 
 private struct FlightHUDRenderer {
     let sample: FlightSample
+    let engineRPM: Double?
     let size: CGSize
     private let inverseCamera: simd_quatd
     /// Axes de la vue 360° dans le repère de la caméra (x droite, y avant, z haut).
@@ -123,9 +126,10 @@ private struct FlightHUDRenderer {
     init(
         sample: FlightSample, mountingPitch: Double, isInverted: Bool, yawOffset: Double,
         signedLoadFactor: Double, camera: Video360CameraState, projection: Video360Projection,
-        offset: HUDOffset, size: CGSize
+        offset: HUDOffset, engineRPM: Double?, size: CGSize
     ) {
         self.sample = sample
+        self.engineRPM = engineRPM
         self.size = size
         isEquirectangular = projection == .flat
         cameraOffset = Double(projection.cameraOffset)
@@ -419,6 +423,14 @@ private struct FlightHUDRenderer {
         pointer.closeSubpath()
         context.fill(pointer, with: .color(yellow))
         text(&context, "GS km/h", at: CGPoint(x: tape.midX, y: top - 12 * scale), size: 12)
+
+        // Régime moteur sous la bande.
+        if let engineRPM {
+            text(
+                &context, "\(Int(engineRPM.rounded())) RPM",
+                at: CGPoint(x: tape.midX, y: tape.maxY + 16 * scale), size: 15
+            )
+        }
     }
 
     private func drawAltitudeTape(in context: inout GraphicsContext) {
@@ -547,7 +559,7 @@ private struct FlightHUDRenderer {
         let color = LoadFactorColorScale.color(for: signedLoadFactor)
         text(
             &context, String(format: "%.1f G", signedLoadFactor),
-            at: CGPoint(x: center.x, y: size.height * 0.86), size: 20, color: color
+            at: CGPoint(x: center.x, y: size.height * 0.86), size: 32, color: color
         )
     }
 }

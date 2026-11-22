@@ -68,6 +68,7 @@ struct ContentView: View {
     @State private var detachedWindows = DetachedWindowManager()
     @State private var isChaseCam3DPresented = false
     @AppStorage("workspaceLayout") private var layout = WorkspaceLayout.standard
+    @AppStorage("frontVideoShowsHUD") private var frontVideoShowsHUD = true
     @State private var isKeyboardHelpPresented = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
@@ -149,6 +150,8 @@ struct ContentView: View {
                 model.setVideo360DynamicAllowed(newLayout != .videoMain && newLayout != .hud)
                 // Layouts 3 et 5 : vue 360° activée par défaut si elle est disponible.
                 model.setVideo360EnabledByDefault(newLayout == .videoMain || newLayout == .hud)
+                // Layout 5 : le HUD est réactivé à l'arrivée sur le layout.
+                if newLayout == .hud { frontVideoShowsHUD = true }
             }
             #if os(iOS)
             .toolbar { mainToolbar }
@@ -907,6 +910,8 @@ struct FlightWorkspace: View {
     // Layout 2 (4 incrustations) et layout 3 (vidéo avant et chase cam) : même principe, réglages séparés.
     /// Orientation et champ de vision de la vue 360° du layout 5 (le HUD s'y conforme).
     @State private var hudCamera = Video360CameraState()
+    /// Vidéo avant des layouts 1 à 4 : HUD superposé (comme au layout 5) au lieu des instruments incrustés.
+    @AppStorage("frontVideoShowsHUD") private var frontVideoShowsHUD = true
     /// Projection de la vue 360° : réglage général de la barre d'outils (icône globe), auquel le HUD se conforme.
     @AppStorage(Video360Projection.storageKey) private var hudProjection = Video360Projection.fisheye
     /// Horizons artificiels réduits (seule la poignée reste visible).
@@ -1294,7 +1299,7 @@ struct FlightWorkspace: View {
                     previousBookmark: isCompact ? nil : model.previousBookmarkName,
                     upcomingBookmark: isCompact ? nil : model.upcomingBookmarkName,
                     flightSample: model.currentSample,
-                    showsFlightData: true,
+                    showsFlightData: !frontVideoShowsHUD,
                     timestampAlignment: .topTrailing,
                     mountingPitch: model.mountingPitch,
                     isCameraInverted: model.isCameraInverted,
@@ -1303,10 +1308,26 @@ struct FlightWorkspace: View {
                     video360Offset: model.video360DynamicOffset,
                     video360YawPreset: model.video360FrontPreset,
                     isCompact: isCompact,
-                    showsEngineRPM: !isCompact && layout == .standard,
-                    engineRPM: model.currentEngineRPM
+                    showsEngineRPM: !frontVideoShowsHUD && !isCompact && layout == .standard,
+                    engineRPM: model.currentEngineRPM,
+                    onVideo360CameraChange: { hudCamera = $0 }
                 )
                 .id(model.isVideo360Enabled)
+                if frontVideoShowsHUD {
+                    // Même HUD qu'au layout 5, conforme à la vue 360° affichée.
+                    FlightHUDView(
+                        sample: model.currentSample,
+                        mountingPitch: model.mountingPitch,
+                        isCameraInverted: model.isCameraInverted,
+                        yawOffset: model.hudYawOffset,
+                        signedLoadFactor: model.currentSignedLoadFactor,
+                        camera: model.isVideo360Enabled ? hudCamera : Video360CameraState(),
+                        projection: model.isVideo360Enabled ? hudProjection : .standard,
+                        offset: model.hudOffset,
+                        engineRPM: model.currentEngineRPM
+                    )
+                    .allowsHitTesting(false)
+                }
                 if !isCompact {
                     arestiBadge(alignment: arestiCorner.alignment)
                 }
@@ -1364,17 +1385,20 @@ struct FlightWorkspace: View {
                 .id(model.isVideo360Enabled)
             }
 
-            ObservationScope {
-                FlightHUDView(
-                    sample: model.currentSample,
-                    mountingPitch: model.mountingPitch,
-                    isCameraInverted: model.isCameraInverted,
-                    yawOffset: model.hudYawOffset,
-                    signedLoadFactor: model.currentSignedLoadFactor,
-                    camera: model.isVideo360Enabled ? hudCamera : Video360CameraState(),
-                    projection: model.isVideo360Enabled ? hudProjection : .standard,
-                    offset: model.hudOffset
-                )
+            if frontVideoShowsHUD {
+                ObservationScope {
+                    FlightHUDView(
+                        sample: model.currentSample,
+                        mountingPitch: model.mountingPitch,
+                        isCameraInverted: model.isCameraInverted,
+                        yawOffset: model.hudYawOffset,
+                        signedLoadFactor: model.currentSignedLoadFactor,
+                        camera: model.isVideo360Enabled ? hudCamera : Video360CameraState(),
+                        projection: model.isVideo360Enabled ? hudProjection : .standard,
+                        offset: model.hudOffset,
+                        engineRPM: model.currentEngineRPM
+                    )
+                }
             }
 
             ObservationScope { arestiBadge(alignment: arestiCorner.alignment) }
@@ -1382,9 +1406,11 @@ struct FlightWorkspace: View {
         .overlay { ObservationScope { loadFactorFrame(cornerRadius: 0) } }
         .overlay(alignment: .topTrailing) { ObservationScope { hudCameraMenu } }
         .overlay(alignment: .bottomLeading) {
-            ObservationScope {
-                HUDOffsetPad(offset: model.hudOffset) { right, up in model.nudgeHUDOffset(right: right, up: up) }
-                    .padding(10)
+            if frontVideoShowsHUD {
+                ObservationScope {
+                    HUDOffsetPad(offset: model.hudOffset) { right, up in model.nudgeHUDOffset(right: right, up: up) }
+                        .padding(10)
+                }
             }
         }
         .padding(6)
@@ -1708,9 +1734,13 @@ struct FlightWorkspace: View {
 private struct Video360Toggles: View {
     let model: FlightViewModel
     @AppStorage(Video360Projection.storageKey) private var projection = Video360Projection.fisheye
+    @AppStorage("frontVideoShowsHUD") private var frontVideoShowsHUD = true
 
     var body: some View {
         HStack(spacing: 10) {
+            labeledSwitch("HUD", isOn: $frontVideoShowsHUD)
+                .help("Vidéo avant des layouts 1 à 4 : HUD superposé au lieu des instruments incrustés")
+
             labeledSwitch(
                 "360",
                 isOn: Binding(
