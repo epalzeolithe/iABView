@@ -363,7 +363,7 @@ struct FlightVideoDataOverlay: View {
     }
 
     private var engineRPMMetric: some View {
-        let text = engineRPM.map { "\(Int($0.rounded())) tr/min" } ?? "— tr/min"
+        let text = engineRPM.map { "\(Int(($0 / 10).rounded()) * 10) tr/min" } ?? "— tr/min"
 
         return VStack(spacing: 0) {
             Text("RPM")

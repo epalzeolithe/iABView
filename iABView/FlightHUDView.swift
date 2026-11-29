@@ -459,7 +459,7 @@ private struct FlightHUDRenderer {
         // Régime moteur sous la bande.
         if let engineRPM {
             text(
-                &context, "\(Int(engineRPM.rounded())) RPM",
+                &context, "\(Int((engineRPM / 10).rounded()) * 10) RPM",
                 at: CGPoint(x: tape.midX, y: tape.maxY + 16 * scale), size: 15
             )
         }
