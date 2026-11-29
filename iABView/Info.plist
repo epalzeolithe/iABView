@@ -16,6 +16,19 @@
 	<string>AppIcon</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>iABView enregistre sa fenêtre afin d’exporter une vidéo du vol.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.epalzeolithe.iabview</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>iabview</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>UTExportedTypeDeclarations</key>

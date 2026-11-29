@@ -10,15 +10,36 @@ struct HUDOffset: Equatable, Codable, Sendable {
     var up = 0.0
 }
 
+/// Mode de calcul du réticule FPV.
+enum FPVMode: String {
+    /// Route GPS + pente de trajectoire ; ailes parallèles à l'horizon (vol « normal »).
+    case planar
+    /// Vecteur vitesse 3D (est, nord, haut) ; tient sur les lignes verticales et en vol dos, ailes dans le plan
+    /// des ailes de l'avion (voltige).
+    case spatial
+
+    static let storageKey = "HUD.fpvMode"
+}
+
 /// Croix de flèches qui décale le centre du HUD par rapport à la vidéo (0,5° par appui) ; le point central le remet à zéro.
 struct HUDOffsetPad: View {
     let offset: HUDOffset
     /// Décalage demandé en degrés (vers la droite, vers le haut) ; (0, 0) remet le HUD au centre.
     let onNudge: (Double, Double) -> Void
     private let step = 0.5
+    @AppStorage(FPVMode.storageKey) private var fpvMode = FPVMode.spatial
 
     var body: some View {
         VStack(spacing: 3) {
+            Picker("FPV", selection: $fpvMode) {
+                Text("FPV 2D").tag(FPVMode.planar)
+                Text("FPV 3D").tag(FPVMode.spatial)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.mini)
+            .frame(width: 90)
+            .help("Réticule FPV : 2D (route + pente) ou 3D (vecteur vitesse, voltige)")
             button("chevron.up", help: "Décaler le HUD vers le haut") { onNudge(0, step) }
             HStack(spacing: 3) {
                 button("chevron.left", help: "Décaler le HUD vers la gauche") { onNudge(-step, 0) }
@@ -72,6 +93,9 @@ struct FlightHUDView: View {
     var offset = HUDOffset()
     /// Régime moteur estimé par le son, affiché sous la bande de vitesse ; rien tant qu'il est inconnu.
     var engineRPM: Double?
+    /// Vitesse 3D fusionnée GPS + accéléromètre (m/s, repère des gyros) pour le FPV 3D ; sinon le GPS seul.
+    var fusedVelocity: SIMD3<Double>?
+    @AppStorage(FPVMode.storageKey) private var fpvMode = FPVMode.spatial
 
     var body: some View {
         Canvas { context, size in
@@ -79,7 +103,8 @@ struct FlightHUDView: View {
             let renderer = FlightHUDRenderer(
                 sample: sample, mountingPitch: mountingPitch, isInverted: isCameraInverted,
                 yawOffset: yawOffset, signedLoadFactor: signedLoadFactor,
-                camera: camera, projection: projection, offset: offset, engineRPM: engineRPM, size: size
+                camera: camera, projection: projection, offset: offset, engineRPM: engineRPM,
+                fpvMode: fpvMode, fusedVelocity: fusedVelocity, size: size
             )
             context.drawLayer { layer in
                 // Liseré sombre autour de tous les tracés : lisible sur ciel clair comme sur sol sombre.
@@ -117,6 +142,9 @@ private struct FlightHUDRenderer {
     private let yawOffset: Double
     private let signedLoadFactor: Double
     private let noseDirection: SIMD3<Double>
+    private let rightWing: SIMD3<Double>
+    private let fpvMode: FPVMode
+    private let fusedVelocity: SIMD3<Double>?
 
     private let main = Color.white
     private let green = Color(red: 0.25, green: 1, blue: 0.45)
@@ -126,8 +154,11 @@ private struct FlightHUDRenderer {
     init(
         sample: FlightSample, mountingPitch: Double, isInverted: Bool, yawOffset: Double,
         signedLoadFactor: Double, camera: Video360CameraState, projection: Video360Projection,
-        offset: HUDOffset, engineRPM: Double?, size: CGSize
+        offset: HUDOffset, engineRPM: Double?, fpvMode: FPVMode,
+        fusedVelocity: SIMD3<Double>?, size: CGSize
     ) {
+        self.fpvMode = fpvMode
+        self.fusedVelocity = fusedVelocity
         self.sample = sample
         self.engineRPM = engineRPM
         self.size = size
@@ -151,6 +182,7 @@ private struct FlightHUDRenderer {
         trueHeading = Self.normalized(noseHeading + yawOffset) * 180 / .pi
         roll = sample.attitude(mountingPitch: mountingPitch, isInverted: isInverted).roll
         noseDirection = sample.noseDirection(mountingPitch: mountingPitch, isInverted: isInverted)
+        rightWing = sample.rightWingDirection(mountingPitch: mountingPitch, isInverted: isInverted)
     }
 
     func draw(in context: inout GraphicsContext) {
@@ -521,22 +553,59 @@ private struct FlightHUDRenderer {
 
     /// Vecteur vitesse : où va réellement l'avion. Route GPS (dans le repère des gyros) et pente de trajectoire.
     private func drawFlightPathVector(in context: inout GraphicsContext) {
-        guard sample.speed > 15 else { return }
         let groundSpeed = sample.speed / 3.6
         let climb = sample.verticalSpeed * 0.3048 / 60
-        let pathAngle = atan2(climb, groundSpeed)
         let track = sample.heading * .pi / 180 - yawOffset
-        let velocity = direction(heading: track, elevation: pathAngle)
-        guard let point = project(velocity),
-              let along = project(direction(heading: track + 0.02, elevation: pathAngle)),
-              let above = project(direction(heading: track, elevation: pathAngle + degrees(1))) else { return }
-        guard point.x > -50, point.x < size.width + 50, point.y > -50, point.y < size.height + 50 else { return }
+        let point: CGPoint
+        let tangent: CGPoint
+        let up: CGPoint
 
-        let tangentLength = hypot(along.x - point.x, along.y - point.y)
-        guard tangentLength > 0.0001 else { return }
-        let tangent = CGPoint(x: (along.x - point.x) / tangentLength, y: (along.y - point.y) / tangentLength)
-        var up = CGPoint(x: -tangent.y, y: tangent.x)
-        if up.x * (above.x - point.x) + up.y * (above.y - point.y) < 0 { up = CGPoint(x: -up.x, y: -up.y) }
+        switch fpvMode {
+        case .planar:
+            guard sample.speed > 15 else { return }
+            let pathAngle = atan2(climb, groundSpeed)
+            let velocity = direction(heading: track, elevation: pathAngle)
+            guard let projected = project(velocity),
+                  let along = project(direction(heading: track + 0.02, elevation: pathAngle)),
+                  let above = project(direction(heading: track, elevation: pathAngle + degrees(1))) else { return }
+            let tangentLength = hypot(along.x - projected.x, along.y - projected.y)
+            guard tangentLength > 0.0001 else { return }
+            point = projected
+            tangent = CGPoint(x: (along.x - projected.x) / tangentLength, y: (along.y - projected.y) / tangentLength)
+            var normal = CGPoint(x: -tangent.y, y: tangent.x)
+            if normal.x * (above.x - projected.x) + normal.y * (above.y - projected.y) < 0 {
+                normal = CGPoint(x: -normal.x, y: -normal.y)
+            }
+            up = normal
+
+        case .spatial:
+            // Vecteur vitesse 3D (repère des gyros, z haut) : défini aussi à la verticale, où la route GPS ne l'est pas.
+            // Fusionné avec l'accéléromètre quand il est disponible, GPS seul sinon.
+            let velocity3D = fusedVelocity
+                ?? SIMD3<Double>(groundSpeed * sin(track), groundSpeed * cos(track), climb)
+            let speed3D = simd_length(velocity3D)
+            guard speed3D > 15 / 3.6 else { return }
+            let velocity = velocity3D / speed3D
+            // Ailes de l'avion ramenées perpendiculairement à la vitesse ; « haut » = dos de l'avion.
+            let wingRaw = rightWing - simd_dot(rightWing, velocity) * velocity
+            let wingLength = simd_length(wingRaw)
+            guard wingLength > 0.05 else { return }
+            let wing = wingRaw / wingLength
+            let top = simd_cross(wing, velocity)
+            let probe = 0.02
+            guard let projected = project(velocity),
+                  let toWing = project(simd_normalize(velocity + probe * wing)),
+                  let toTop = project(simd_normalize(velocity + probe * top)) else { return }
+            let wingScreen = CGPoint(x: toWing.x - projected.x, y: toWing.y - projected.y)
+            let topScreen = CGPoint(x: toTop.x - projected.x, y: toTop.y - projected.y)
+            let wingScreenLength = hypot(wingScreen.x, wingScreen.y)
+            let topScreenLength = hypot(topScreen.x, topScreen.y)
+            guard wingScreenLength > 0.0001, topScreenLength > 0.0001 else { return }
+            point = projected
+            tangent = CGPoint(x: wingScreen.x / wingScreenLength, y: wingScreen.y / wingScreenLength)
+            up = CGPoint(x: topScreen.x / topScreenLength, y: topScreen.y / topScreenLength)
+        }
+        guard point.x > -50, point.x < size.width + 50, point.y > -50, point.y < size.height + 50 else { return }
 
         // Ailes parallèles à l'horizon local, dérive vers le haut (côté ciel).
         let radius = 8 * scale

@@ -585,8 +585,20 @@ struct Video360DirectionPad: View {
         #endif
     }
 
+    /// Pas de croix sur iPhone : elle masque trop l'image (la vue 360° se manipule au doigt).
+    private var isHidden: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
+    @ViewBuilder
     var body: some View {
-        if showsDirections {
+        if isHidden {
+            EmptyView()
+        } else if showsDirections {
             fullPad
         } else {
             centerButton

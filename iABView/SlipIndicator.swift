@@ -90,6 +90,8 @@ extension FlightSample {
 /// Petit inclinomètre : tube courbe, repères centraux et bille.
 struct SlipBallView: View {
     let reading: SlipIndicator.Reading?
+    /// Posée directement sur la vidéo (layout 5) : pas de fond, et verre du tube semi-transparent.
+    var overVideo = false
 
     var body: some View {
         VStack(spacing: 2) {
@@ -99,11 +101,16 @@ struct SlipBallView: View {
             .frame(width: 148, height: 34)
             Text(caption)
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(overVideo ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+                .shadow(color: .black.opacity(overVideo ? 0.8 : 0), radius: 2)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: .rect(cornerRadius: 10, style: .continuous))
+        .background {
+            if !overVideo {
+                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.ultraThinMaterial)
+            }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Bille de dérapage")
         .accessibilityValue(caption)
@@ -139,7 +146,7 @@ struct SlipBallView: View {
         // Contour sombre, puis verre clair du tube par-dessus.
         context.stroke(tube, with: .color(.black.opacity(0.35)),
                        style: StrokeStyle(lineWidth: tubeWidth + 1.5, lineCap: .round))
-        context.stroke(tube, with: .color(Color(white: 0.92)),
+        context.stroke(tube, with: .color(Color(white: 0.92).opacity(overVideo ? 0.4 : 1)),
                        style: StrokeStyle(lineWidth: tubeWidth, lineCap: .round))
 
         // Repères : la bille est centrée quand elle est entre les deux traits.

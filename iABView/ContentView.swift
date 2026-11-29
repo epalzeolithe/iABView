@@ -74,7 +74,10 @@ struct ContentView: View {
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
     @State private var isBookmarkDialogPresented = false
     @State private var bookmarkTimeText = ""
-    @State private var isLastBundleDialogPresented = false
+    /// Ouverture automatique du dernier vol en attente : l'écran d'accueil montre les derniers vols pendant
+    /// `lastBundleAutoOpenDelay`, puis le premier s'ouvre si l'utilisateur n'a rien choisi entre-temps.
+    @State private var isAutoOpeningLastBundle = false
+    private let lastBundleAutoOpenDelay: Duration = .seconds(2)
     @State private var didAskToRestoreLastBundle = false
     @State private var isBundleImporterPresented = false
 
@@ -107,6 +110,7 @@ struct ContentView: View {
                 currentBookmarkID: { model.currentBookmarkID },
                 onOpen: openBundlePanel,
                 onSelectRecent: { recent in
+                    isAutoOpeningLastBundle = false
                     model.openBundle(recent.url)
                     preferredCompactColumn = .detail
                 },
@@ -127,6 +131,13 @@ struct ContentView: View {
                 model: model,
                 isRecording: recorder.isRecording,
                 onOpen: openBundlePanel,
+                onSelectRecent: { recent in
+                    isAutoOpeningLastBundle = false
+                    model.openBundle(recent.url)
+                    preferredCompactColumn = .detail
+                },
+                autoOpenBundleName: isAutoOpeningLastBundle ? model.lastBundleName : nil,
+                onCancelAutoOpen: { isAutoOpeningLastBundle = false },
                 onToggleRecording: {
                     recorder.toggleRecording()
                 },
@@ -207,10 +218,8 @@ struct ContentView: View {
             if let initialBundleURL {
                 model.openBundle(initialBundleURL)
                 preferredCompactColumn = .detail
-            } else if true { // DEBUG-TEMP
-                model.openLastBundle()
             } else {
-                isLastBundleDialogPresented = model.lastBundleName != nil
+                isAutoOpeningLastBundle = model.lastBundleName != nil
             }
         }
         #if os(macOS)
@@ -221,28 +230,22 @@ struct ContentView: View {
             detachedWindows.closeAll()
         }
         #endif
-        .onOpenURL { url in
-            model.openBundle(url)
-            preferredCompactColumn = .detail
-        }
-        .task(id: isLastBundleDialogPresented) {
-            guard isLastBundleDialogPresented else { return }
+        .onOpenURL(perform: handleOpenURL)
+        #if os(macOS)
+        // Un lien iabview:// est traité par la fenêtre existante au lieu d'en ouvrir une nouvelle.
+        .handlesExternalEvents(preferring: ["\(DeepLink.scheme):"], allowing: ["*"])
+        #endif
+        .task(id: isAutoOpeningLastBundle) {
+            guard isAutoOpeningLastBundle else { return }
             do {
-                try await Task.sleep(for: .seconds(2))
+                try await Task.sleep(for: lastBundleAutoOpenDelay)
             } catch {
                 return
             }
-            guard isLastBundleDialogPresented else { return }
-            isLastBundleDialogPresented = false
+            // Un vol choisi entre-temps (liste, panneau, lien) a priorité sur l'ouverture automatique.
+            guard isAutoOpeningLastBundle, model.bundleURL == nil, !model.isLoading else { return }
+            isAutoOpeningLastBundle = false
             model.openLastBundle()
-        }
-        .alert("Ouvrir le dernier vol ?", isPresented: $isLastBundleDialogPresented) {
-            Button("Ouvrir") {
-                model.openLastBundle()
-            }
-            Button("Non", role: .cancel) {}
-        } message: {
-            Text(model.lastBundleName ?? "Dernier bundle ABView")
         }
         .sheet(isPresented: $isBookmarkDialogPresented) {
             BookmarkCreationSheet(
@@ -306,7 +309,7 @@ struct ContentView: View {
                 Video360Toggles(model: model)
             }
 
-            if !isRunningOnIPhone {
+            do {
                 // Élément à part : dans le groupe principal, l'iPad le repliait dans le menu « … ».
                 ToolbarItem {
                     Menu {
@@ -553,7 +556,42 @@ struct ContentView: View {
     }
     #endif
 
+    /// Fichier ouvert par le système ou lien `iabview://` (voir `DeepLink`).
+    private func handleOpenURL(_ url: URL) {
+        let bundleURL: URL
+        // Un lien peut venir d'une page web : il n'accorde pas l'écriture dans le vol.
+        var grantsWriteAccess = false
+
+        switch DeepLink(url: url) {
+        case nil:
+            bundleURL = url
+            grantsWriteAccess = true
+        case .launch:
+            return
+        case .openPath(let path):
+            bundleURL = URL(fileURLWithPath: path)
+        case .openRecent(let name):
+            guard let recent = model.recentBundles.first(where: {
+                $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
+            }) else {
+                isAutoOpeningLastBundle = false
+                model.reportError("« \(name) » ne figure pas dans les derniers vols.")
+                return
+            }
+            bundleURL = recent.url
+        case .invalid:
+            isAutoOpeningLastBundle = false
+            model.reportError("Lien non reconnu : \(url.absoluteString)")
+            return
+        }
+
+        isAutoOpeningLastBundle = false
+        model.openBundle(bundleURL, grantsWriteAccess: grantsWriteAccess)
+        preferredCompactColumn = .detail
+    }
+
     private func openBundlePanel() {
+        isAutoOpeningLastBundle = false
         #if os(macOS)
         let panel = NSOpenPanel()
         panel.title = "Ouvrir un bundle ABView"
@@ -886,10 +924,57 @@ enum WorkspaceLayout: String, CaseIterable, Identifiable {
     }
 }
 
+/// Derniers vols proposés sur l'écran d'accueil (« Aucun vol ouvert »).
+private struct RecentBundlesList: View {
+    let bundles: [RecentBundle]
+    let onSelect: (RecentBundle) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Derniers vols")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+            ForEach(bundles) { recent in
+                Button {
+                    onSelect(recent)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(recent.name)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(recent.url.deletingLastPathComponent().path(percentEncoded: false))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                .help(recent.url.path(percentEncoded: false))
+            }
+        }
+        .frame(maxWidth: 420)
+    }
+}
+
 struct FlightWorkspace: View {
     let model: FlightViewModel
     let isRecording: Bool
     let onOpen: () -> Void
+    let onSelectRecent: (RecentBundle) -> Void
+    /// Nom du vol qui va s'ouvrir automatiquement à l'issue de la tempo, nil sinon.
+    let autoOpenBundleName: String?
+    let onCancelAutoOpen: () -> Void
     let onToggleRecording: () -> Void
     let onAddBookmark: () -> Void
     let onDetachFront: () -> Void
@@ -948,12 +1033,33 @@ struct FlightWorkspace: View {
             } actions: {
                 Button("Ouvrir un vol", action: onOpen)
                     .buttonStyle(.borderedProminent)
+                if !model.recentBundles.isEmpty {
+                    RecentBundlesList(bundles: model.recentBundles, onSelect: onSelectRecent)
+                        .padding(.top, 12)
+                }
+                if let autoOpenBundleName {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Ouverture de « \(autoOpenBundleName) »…")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                        Button("Annuler", action: onCancelAutoOpen)
+                            .buttonStyle(.borderless)
+                    }
+                    .font(.callout)
+                    .frame(maxWidth: 420)
+                    .padding(.top, 4)
+                }
             }
         } else {
             GeometryReader { proxy in
                 #if os(iOS)
                 if UIDevice.current.userInterfaceIdiom == .phone {
-                    if proxy.size.height > proxy.size.width {
+                    if layout != .standard {
+                        phoneLayoutWorkspace(in: proxy.size)
+                    } else if proxy.size.height > proxy.size.width {
                         IPhonePortraitFlightView(
                             model: model,
                             onAddBookmark: onAddBookmark,
@@ -1014,44 +1120,74 @@ struct FlightWorkspace: View {
         }
     }
 
+    /// Contenu principal de l'espace de travail selon le layout (hors bille de dérapage et bandeaux du bas).
+    @ViewBuilder
+    private func layoutContent(in size: CGSize) -> some View {
+    switch layout {
+    case .standard:
+        ObservationScope { videoRow }
+            .frame(height: max(320, size.height * 0.48))
+
+        instrumentRow
+            .frame(maxHeight: .infinity)
+            .layoutPriority(1)
+    case .chaseCam:
+        chaseCamLayout(videoIsMain: false)
+            .frame(maxHeight: .infinity)
+            .layoutPriority(1)
+    case .raceBoxChase:
+        chaseCamLayout(videoIsMain: false, usesRaceBoxChase: true)
+            .frame(maxHeight: .infinity)
+            .layoutPriority(1)
+    case .videoMain:
+        chaseCamLayout(videoIsMain: true)
+            .frame(maxHeight: .infinity)
+            .layoutPriority(1)
+    case .hud:
+        hudLayout
+            .frame(maxHeight: .infinity)
+            .layoutPriority(1)
+    }
+    }
+
+    #if os(iOS)
+    /// iPhone, layouts 2 à 5 : le layout occupe l'écran (portrait ou paysage), sous une barre de transport compacte.
+    private func phoneLayoutWorkspace(in size: CGSize) -> some View {
+        VStack(spacing: 4) {
+            layoutContent(in: size)
+                .frame(maxHeight: .infinity)
+                .layoutPriority(1)
+                .clipped()
+                .overlay(alignment: .bottom) {
+                    if layout == .hud {
+                        ObservationScope { SlipBallView(reading: model.currentSlip, overVideo: true) }
+                            .scaleEffect(0.5, anchor: .bottom)
+                            .padding(.bottom, 4)
+                            .allowsHitTesting(false)
+                    }
+                }
+            ObservationScope { IPhoneTransportBar(model: model, onAddBookmark: onAddBookmark) }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 4)
+        }
+    }
+
+    #endif
+
     private func regularWorkspace(in size: CGSize) -> some View {
         // Ce corps ne lit aucune valeur du modèle qui change pendant la lecture : chaque bloc
         // est enveloppé dans un `ObservationScope` pour que seul le bloc concerné soit
         // réévalué à chaque tick de `currentIndex`, et non tout l'espace de travail.
         VStack(spacing: 6) {
             VStack(spacing: 6) {
-            switch layout {
-            case .standard:
-                ObservationScope { videoRow }
-                    .frame(height: max(320, size.height * 0.48))
-
-                instrumentRow
-                    .frame(maxHeight: .infinity)
-                    .layoutPriority(1)
-            case .chaseCam:
-                chaseCamLayout(videoIsMain: false)
-                    .frame(maxHeight: .infinity)
-                    .layoutPriority(1)
-            case .raceBoxChase:
-                chaseCamLayout(videoIsMain: false, usesRaceBoxChase: true)
-                    .frame(maxHeight: .infinity)
-                    .layoutPriority(1)
-            case .videoMain:
-                chaseCamLayout(videoIsMain: true)
-                    .frame(maxHeight: .infinity)
-                    .layoutPriority(1)
-            case .hud:
-                hudLayout
-                    .frame(maxHeight: .infinity)
-                    .layoutPriority(1)
-            }
+            layoutContent(in: size)
             }
             .frame(maxHeight: .infinity)
             .layoutPriority(1)
             // Bille de dérapage, en bas au centre de la zone principale (le layout 1 la place sous la vue STL, les 2, 3 et 4 n'en ont pas, le 5 la réduit).
             .overlay(alignment: .bottom) {
                 if layout == .hud {
-                    ObservationScope { SlipBallView(reading: model.currentSlip) }
+                    ObservationScope { SlipBallView(reading: model.currentSlip, overVideo: true) }
                         .scaleEffect(0.65, anchor: .bottom)
                         .padding(.bottom, 8)
                         .allowsHitTesting(false)
@@ -1319,12 +1455,13 @@ struct FlightWorkspace: View {
                         sample: model.currentSample,
                         mountingPitch: model.mountingPitch,
                         isCameraInverted: model.isCameraInverted,
-                        yawOffset: model.hudYawOffset,
+                        yawOffset: model.currentHUDYawOffset,
                         signedLoadFactor: model.currentSignedLoadFactor,
                         camera: model.isVideo360Enabled ? hudCamera : Video360CameraState(),
                         projection: model.isVideo360Enabled ? hudProjection : .standard,
                         offset: model.hudOffset,
-                        engineRPM: model.currentEngineRPM
+                        engineRPM: model.currentEngineRPM,
+                        fusedVelocity: model.currentFusedVelocity
                     )
                     .allowsHitTesting(false)
                 }
@@ -1344,7 +1481,8 @@ struct FlightWorkspace: View {
                     } else {
                         Video360DirectionPad { model.applyVideo360Preset($0, onBackPane: false) }
                             .padding(.bottom, 110)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                            .padding(.trailing, 10)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                     }
                 }
             }
@@ -1391,12 +1529,13 @@ struct FlightWorkspace: View {
                         sample: model.currentSample,
                         mountingPitch: model.mountingPitch,
                         isCameraInverted: model.isCameraInverted,
-                        yawOffset: model.hudYawOffset,
+                        yawOffset: model.currentHUDYawOffset,
                         signedLoadFactor: model.currentSignedLoadFactor,
                         camera: model.isVideo360Enabled ? hudCamera : Video360CameraState(),
                         projection: model.isVideo360Enabled ? hudProjection : .standard,
                         offset: model.hudOffset,
-                        engineRPM: model.currentEngineRPM
+                        engineRPM: model.currentEngineRPM,
+                        fusedVelocity: model.currentFusedVelocity
                     )
                 }
             }

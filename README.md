@@ -91,6 +91,24 @@ Le créateur d’ABV assemble un vol à partir de fichiers sources déposés dan
 
 Sur macOS, l’actualisation des METAR modifie `metar.csv` et recalcule `gps_ias` dans `merged_data.csv`. Une autorisation d’écriture sur le bundle peut être demandée.
 
+### Lancer l’app par un lien
+
+iABView répond au schéma d’URL `iabview://` (macOS et iOS) :
+
+| Lien | Action |
+|---|---|
+| `iabview://` | Lancer l’app ou la mettre au premier plan |
+| `iabview://open?path=/chemin/vers/MonVol.abv` | Ouvrir le vol situé à ce chemin |
+| `iabview://open?name=MonVol.abv` | Ouvrir un des cinq derniers vols par son nom |
+
+Les caractères spéciaux doivent être encodés (`%20` pour une espace, `%26` pour `&`). Sur iOS, préférez `name` : l’app ne peut pas lire un chemin quelconque. Un vol ouvert par un lien n’accorde pas d’écriture automatique (METAR).
+
+Depuis le Terminal :
+
+```bash
+open "iabview://open?path=$HOME/Vols/MonVol.abv"
+```
+
 ## Raccourcis clavier
 
 | Raccourci | Action |

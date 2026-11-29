@@ -285,6 +285,48 @@ final class FlightViewModel {
     }
 
     @ObservationIgnored
+    private var hudYawSeriesCache: (revision: Int, mountingPitch: Double, isInverted: Bool, offsets: [Double])?
+
+    /// Décalage cap gyro/vrai à chaque échantillon (dérive des gyros comprise), voir `FlightSample.hudYawOffsets`.
+    private var hudYawOffsets: [Double] {
+        if let cache = hudYawSeriesCache, cache.revision == samplesRevision,
+           cache.mountingPitch == mountingPitch, cache.isInverted == isCameraInverted {
+            return cache.offsets
+        }
+        let offsets = FlightSample.hudYawOffsets(
+            samples: samples, mountingPitch: mountingPitch, isInverted: isCameraInverted
+        )
+        hudYawSeriesCache = (samplesRevision, mountingPitch, isCameraInverted, offsets)
+        return offsets
+    }
+
+    /// Décalage cap gyro/vrai (radians) à l'instant affiché, pour le HUD.
+    var currentHUDYawOffset: Double {
+        let offsets = hudYawOffsets
+        return offsets.indices.contains(currentIndex) ? offsets[currentIndex] : hudYawOffset
+    }
+
+    @ObservationIgnored
+    private var fusedVelocityCache: (revision: Int, mountingPitch: Double, isInverted: Bool, velocities: [SIMD3<Double>])?
+
+    /// Vitesse 3D fusionnée GPS + accéléromètre de tout le vol ; recalculée quand le vol ou le calage en cap change.
+    private var fusedVelocities: [SIMD3<Double>] {
+        if let cache = fusedVelocityCache, cache.revision == samplesRevision,
+           cache.mountingPitch == mountingPitch, cache.isInverted == isCameraInverted {
+            return cache.velocities
+        }
+        let velocities = FlightSample.fusedVelocities(samples: samples, yawOffsets: hudYawOffsets)
+        fusedVelocityCache = (samplesRevision, mountingPitch, isCameraInverted, velocities)
+        return velocities
+    }
+
+    /// Vitesse 3D fusionnée (m/s, repère des gyros) à l'instant affiché, pour le FPV 3D du HUD.
+    var currentFusedVelocity: SIMD3<Double>? {
+        let velocities = fusedVelocities
+        return velocities.indices.contains(currentIndex) ? velocities[currentIndex] : nil
+    }
+
+    @ObservationIgnored
     private var slipCache: (revision: Int, mountingPitch: Double, isInverted: Bool, series: SlipIndicator.Series)?
 
     /// Bille de dérapage pour tout le vol ; recalculée quand le vol, la source d'attitude ou le calage change.
@@ -505,6 +547,10 @@ final class FlightViewModel {
 
     func cancelLoading() {
         loadTask?.cancel()
+    }
+
+    func reportError(_ message: String) {
+        errorMessage = message
     }
 
     func dismissError() {

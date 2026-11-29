@@ -245,8 +245,7 @@ struct IPhoneLandscapeFlightView: View {
             }
             .frame(maxHeight: .infinity)
 
-            timeline
-            compactControls
+            IPhoneTransportBar(model: model, onAddBookmark: onAddBookmark)
         }
         .padding(6)
         .background(Color(uiColor: .systemGroupedBackground))
@@ -279,42 +278,64 @@ struct IPhoneLandscapeFlightView: View {
             onOpenFullScreen(selection)
         }
     }
+}
 
-    private var timeline: some View {
-        HStack(spacing: 6) {
-            Text(model.currentTime.clockString)
-            BookmarkTimelineSlider(
-                value: Binding(
-                    get: { model.currentTime },
-                    set: model.seek
-                ),
-                duration: model.duration,
-                bookmarks: model.bookmarks,
-                videoFrameRate: model.frontVideoFrameRate
-            )
-            Text(model.duration.clockString)
+/// Barre de transport compacte de l'iPhone : timeline à favoris et une rangée de commandes.
+struct IPhoneTransportBar: View {
+    let model: FlightViewModel
+    let onAddBookmark: () -> Void
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Text(model.currentTime.clockString)
+                BookmarkTimelineSlider(
+                    value: Binding(
+                        get: { model.currentTime },
+                        set: model.seek
+                    ),
+                    duration: model.duration,
+                    bookmarks: model.bookmarks,
+                    videoFrameRate: model.frontVideoFrameRate
+                )
+                Text(model.duration.clockString)
+            }
+            .font(.caption2.monospacedDigit())
+            .frame(height: 24)
+
+            // Une seule rangée si elle tient, sinon deux : 9 boutons dépassent la largeur d'un iPhone en portrait,
+            // et un contenu plus large que l'écran décale toute la vue.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { transportControls; bookmarkControls }
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) { transportControls }
+                    HStack(spacing: 6) { bookmarkControls }
+                }
+            }
         }
-        .font(.caption2.monospacedDigit())
-        .frame(height: 24)
+        .frame(maxWidth: .infinity)
     }
 
-    private var compactControls: some View {
-        HStack(spacing: 6) {
-            control("Reculer de 10 secondes", symbol: "gobackward.10") { model.jump(by: -10) }
-            control("Reculer de 2 secondes", symbol: "backward.fill") { model.jump(by: -2) }
-            control(
-                model.isPlaying ? "Pause" : "Lecture",
-                symbol: model.isPlaying ? "pause.fill" : "play.fill",
-                prominent: true,
-                action: model.togglePlayback
-            )
-            control("Avancer de 2 secondes", symbol: "forward.fill") { model.jump(by: 2) }
-            control("Avancer de 10 secondes", symbol: "goforward.10") { model.jump(by: 10) }
-            control("Bookmark précédent", symbol: "backward.end.fill", action: model.previousBookmark)
-            control("Bookmark suivant", symbol: "forward.end.fill", action: model.nextBookmark)
-            control("Ajouter un bookmark", symbol: "bookmark.fill", action: onAddBookmark)
-            control("Mise en ligne", symbol: "airplane.departure", action: model.goToTakeoff)
-        }
+    @ViewBuilder
+    private var transportControls: some View {
+        control("Reculer de 10 secondes", symbol: "gobackward.10") { model.jump(by: -10) }
+        control("Reculer de 2 secondes", symbol: "backward.fill") { model.jump(by: -2) }
+        control(
+            model.isPlaying ? "Pause" : "Lecture",
+            symbol: model.isPlaying ? "pause.fill" : "play.fill",
+            prominent: true,
+            action: model.togglePlayback
+        )
+        control("Avancer de 2 secondes", symbol: "forward.fill") { model.jump(by: 2) }
+        control("Avancer de 10 secondes", symbol: "goforward.10") { model.jump(by: 10) }
+    }
+
+    @ViewBuilder
+    private var bookmarkControls: some View {
+        control("Bookmark précédent", symbol: "backward.end.fill", action: model.previousBookmark)
+        control("Bookmark suivant", symbol: "forward.end.fill", action: model.nextBookmark)
+        control("Ajouter un bookmark", symbol: "bookmark.fill", action: onAddBookmark)
+        control("Mise en ligne", symbol: "airplane.departure", action: model.goToTakeoff)
     }
 
     private func control(

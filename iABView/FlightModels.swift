@@ -161,6 +161,11 @@ struct FlightSample: Identifiable, Sendable {
         correctedOrientation(mountingPitch: mountingPitch, isInverted: isInverted).act(SIMD3<Double>(0, 1, 0))
     }
 
+    /// Direction de l'aile droite de l'avion dans le monde (z haut).
+    nonisolated func rightWingDirection(mountingPitch: Double, isInverted: Bool) -> SIMD3<Double> {
+        correctedOrientation(mountingPitch: mountingPitch, isInverted: isInverted).act(SIMD3<Double>(1, 0, 0))
+    }
+
     /// Cap du nez dans le repère des gyros (radians, sens horaire) : il diffère du cap vrai d'un décalage
     /// quasi constant sur le vol (voir `hudYawOffset`).
     nonisolated func gyroNoseHeading(mountingPitch: Double, isInverted: Bool) -> Double {
@@ -182,6 +187,119 @@ struct FlightSample: Identifiable, Sendable {
             cosine += cos(difference)
         }
         return atan2(sine, cosine)
+    }
+
+    /// Décalage de cap gyro/vrai (radians) à chaque échantillon : les gyros dérivent en lacet, une constante unique
+    /// pour tout le vol laisse donc le FPV s'éloigner du nez (même au roulage, où il n'y a ni dérapage ni vent
+    /// relatif). Moyenne circulaire de (route GPS − cap gyro) sur ±`window` secondes, aux instants où la route GPS
+    /// est fiable (vitesse > 30 km/h, faibles inclinaison et assiette). Robuste : une seconde passe écarte les
+    /// mesures à plus de 12° de la première moyenne (GPS dégradé, bascule de source). Calculée toutes les secondes ;
+    /// sans mesure valide, on reprend la dernière valeur connue, puis le décalage global.
+    nonisolated static func hudYawOffsets(
+        samples: [FlightSample], mountingPitch: Double, isInverted: Bool, window: Double = 30
+    ) -> [Double] {
+        let fallback = hudYawOffset(samples: samples, mountingPitch: mountingPitch, isInverted: isInverted)
+        guard let first = samples.first, let last = samples.last else { return [] }
+
+        // Mesures valides : (instant, route GPS − cap gyro).
+        var times: [Double] = []
+        var differences: [Double] = []
+        for sample in samples where sample.speed > 30 {
+            let attitude = sample.attitude(mountingPitch: mountingPitch, isInverted: isInverted)
+            guard abs(attitude.roll) < 20, abs(attitude.pitch) < 20 else { continue }
+            times.append(sample.elapsed)
+            differences.append(
+                sample.heading * .pi / 180 - sample.gyroNoseHeading(mountingPitch: mountingPitch, isInverted: isInverted)
+            )
+        }
+
+        func circularMean(_ range: Range<Int>, around center: Double? = nil, within tolerance: Double = .pi) -> (Double, Int)? {
+            var sine = 0.0, cosine = 0.0, kept = 0
+            for index in range {
+                if let center {
+                    let gap = atan2(sin(differences[index] - center), cos(differences[index] - center))
+                    guard abs(gap) <= tolerance else { continue }
+                }
+                sine += sin(differences[index])
+                cosine += cos(differences[index])
+                kept += 1
+            }
+            return kept > 0 ? (atan2(sine, cosine), kept) : nil
+        }
+
+        // Une valeur par seconde ; nil là où la fenêtre n'a pas assez de mesures.
+        let steps = max(1, Int((last.elapsed - first.elapsed).rounded(.up)) + 1)
+        var grid = [Double?](repeating: nil, count: steps)
+        var low = 0
+        var high = 0
+        for step in 0..<steps {
+            let time = first.elapsed + Double(step)
+            while low < times.count, times[low] < time - window { low += 1 }
+            while high < times.count, times[high] <= time + window { high += 1 }
+            guard high - low >= 5, let (mean, _) = circularMean(low..<high) else { continue }
+            if let (refined, kept) = circularMean(low..<high, around: mean, within: 12 * .pi / 180), kept >= 5 {
+                grid[step] = refined
+            } else {
+                grid[step] = mean
+            }
+        }
+
+        // Trous : dernière valeur connue ; avant la première : la première connue ; aucune : le décalage global.
+        var previous: Double?
+        for step in 0..<steps {
+            if let value = grid[step] { previous = value } else { grid[step] = previous }
+        }
+        if let firstKnown = grid.compactMap({ $0 }).first {
+            for step in 0..<steps where grid[step] == nil { grid[step] = firstKnown }
+        }
+        return samples.map { sample in
+            let step = min(steps - 1, max(0, Int((sample.elapsed - first.elapsed).rounded())))
+            return grid[step] ?? fallback
+        }
+    }
+
+    /// Vitesse GPS (m/s) dans le repère des gyros (x ≈ est, y ≈ nord, z haut) : route corrigée de `yawOffset`.
+    nonisolated func gpsVelocity(yawOffset: Double) -> SIMD3<Double> {
+        let groundSpeed = speed / 3.6
+        let track = heading * .pi / 180 - yawOffset
+        return SIMD3<Double>(groundSpeed * sin(track), groundSpeed * cos(track), verticalSpeed * 0.3048 / 60)
+    }
+
+    /// Accélération inertielle (m/s², repère des gyros, z haut) : force spécifique de l'accéléromètre ramenée dans
+    /// le monde par le quaternion, plus la gravité. nil si l'accéléromètre ou le quaternion sont inexploitables.
+    nonisolated var inertialAcceleration: SIMD3<Double>? {
+        let sensor = simd_quatd(ix: quaternionX, iy: quaternionY, iz: quaternionZ, r: quaternionW)
+        let magnitude = simd_length(sensor.vector)
+        let measured = SIMD3<Double>(accelerationX, accelerationY, accelerationZ)
+        guard magnitude.isFinite, magnitude > 0.000_001, simd_length(measured) > 0.1,
+              simd_length(measured) < 20 * 9.80665 else { return nil }
+        let normalized = simd_quatd(vector: sensor.vector / magnitude)
+        return normalized.act(measured) + SIMD3<Double>(0, 0, -9.80665)
+    }
+
+    /// Vitesse 3D (m/s, repère des gyros) de chaque échantillon, par filtre complémentaire : l'accélération
+    /// inertielle propage la vitesse entre deux mesures (haute fréquence, sans retard), le GPS la recale à
+    /// long terme (biais de l'accéléromètre, erreur d'attitude). Sans accélération exploitable, on retombe sur le GPS.
+    nonisolated static func fusedVelocities(
+        samples: [FlightSample], yawOffsets: [Double], timeConstant: Double = 0.8
+    ) -> [SIMD3<Double>] {
+        var result: [SIMD3<Double>] = []
+        result.reserveCapacity(samples.count)
+        var previousAcceleration: SIMD3<Double>?
+        for (index, sample) in samples.enumerated() {
+            let measured = sample.gpsVelocity(yawOffset: yawOffsets[index])
+            let acceleration = sample.inertialAcceleration
+            defer { previousAcceleration = acceleration }
+            guard index > 0 else { result.append(measured); continue }
+            let dt = sample.elapsed - samples[index - 1].elapsed
+            // Trou ou horodatage incohérent : on repart du GPS.
+            guard dt > 0, dt < 0.5, let acceleration else { result.append(measured); continue }
+            let mean = previousAcceleration.map { ($0 + acceleration) / 2 } ?? acceleration
+            let predicted = result[index - 1] + mean * dt
+            let gain = 1 - exp(-dt / timeConstant)
+            result.append(predicted + gain * (measured - predicted))
+        }
+        return result
     }
 
     nonisolated private func correctedOrientation(
