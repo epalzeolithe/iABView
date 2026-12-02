@@ -224,6 +224,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
         view.antialiasingMode = .multisampling2X
         view.allowsCameraControl = true
         view.scene = context.coordinator.scene
+        context.coordinator.mountingPitch = model.mountingPitch
         context.coordinator.configure(
             samples: model.samples,
             samplesRevision: model.samplesRevision,
@@ -239,6 +240,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
 
     private func updateView(_ view: SCNView, context: Context) {
         view.backgroundColor = platformBackgroundColor
+        context.coordinator.mountingPitch = model.mountingPitch
         context.coordinator.configure(
             samples: model.samples,
             samplesRevision: model.samplesRevision,
@@ -270,6 +272,9 @@ private struct FlightPathScene: PlatformViewRepresentable {
         )
         private let verticalLine = SCNNode()
         private var mainLineColor: PlatformColor?
+        /// Inclinaison de montage du capteur, nécessaire au signe du facteur de charge.
+        var mountingPitch = 15.0
+        private var trajectoryMountingPitch: Double?
         private var otherLineColor = PlatformColor.systemPink
         private let cameraNode = SCNNode()
         private var reference: FlightReference?
@@ -334,7 +339,10 @@ private struct FlightPathScene: PlatformViewRepresentable {
                 : showsSecondaryGPS ? (activeIsPrimary ? principalColor : secondaryColor) : nil
             otherLineColor = activeIsPrimary ? secondaryColor : principalColor
 
+            let pitchChanged = trajectoryMountingPitch != mountingPitch
+            trajectoryMountingPitch = mountingPitch
             let shouldRefreshTrajectory = bundleChanged
+                || pitchChanged
                 || samplesChanged
                 || lastTrajectoryEndTime == nil
                 || currentSample.elapsed < (lastTrajectoryEndTime ?? 0)
@@ -484,7 +492,7 @@ private struct FlightPathScene: PlatformViewRepresentable {
         private func addTrajectory(samples: [FlightSample]) {
             guard let reference, samples.count > 1 else { return }
             let points = samples.map { trackPosition(for: $0, reference: reference) }
-            let colors = samples.map { mainLineColor ?? speedColor($0.speed) }
+            let colors = samples.map { mainLineColor ?? loadFactorColor($0) }
 
             let visualExtent = points.reduce(SCNFloat(0)) { extent, vertex in
                 max(extent, abs(vertex.x), abs(vertex.y), abs(vertex.z))
@@ -756,6 +764,14 @@ private struct FlightPathScene: PlatformViewRepresentable {
             #endif
             colorComponentCache[color] = components
             return components
+        }
+
+        /// Couleur de la trajectoire selon le facteur de charge (même échelle que la jauge),
+        /// quantifiée par pas de 0,1 g pour limiter la taille du cache de couleurs.
+        private func loadFactorColor(_ sample: FlightSample) -> PlatformColor {
+            let value = sample.signedLoadFactor(mountingPitch: mountingPitch)
+            let quantized = (value * 10).rounded() / 10
+            return PlatformColor(LoadFactorColorScale.color(for: quantized))
         }
 
         private func speedColor(_ speed: Double) -> PlatformColor {
