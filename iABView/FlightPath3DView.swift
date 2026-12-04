@@ -275,6 +275,13 @@ private struct FlightPathScene: PlatformViewRepresentable {
         /// Inclinaison de montage du capteur, nécessaire au signe du facteur de charge.
         var mountingPitch = 15.0
         private var trajectoryMountingPitch: Double?
+
+        private struct BoxKey: Equatable {
+            let bundleURL: URL?
+            let revision: Int
+            let secondaryOnly: Bool
+        }
+        private var configuredBoxKey: BoxKey?
         private var otherLineColor = PlatformColor.systemPink
         private let cameraNode = SCNNode()
         private var reference: FlightReference?
@@ -338,6 +345,12 @@ private struct FlightPathScene: PlatformViewRepresentable {
                 ? secondaryColor
                 : showsSecondaryGPS ? (activeIsPrimary ? principalColor : secondaryColor) : nil
             otherLineColor = activeIsPrimary ? secondaryColor : principalColor
+
+            let boxKey = BoxKey(bundleURL: bundleURL, revision: samplesRevision, secondaryOnly: tracksSecondaryOnly)
+            if boxKey != configuredBoxKey {
+                configuredBoxKey = boxKey
+                addAerobaticBox(samples: samples)
+            }
 
             let pitchChanged = trajectoryMountingPitch != mountingPitch
             trajectoryMountingPitch = mountingPitch
@@ -549,6 +562,86 @@ private struct FlightPathScene: PlatformViewRepresentable {
                 sides: 6
             )
             node.name = "secondaryTrajectory"
+            scene.rootNode.addChildNode(node)
+        }
+
+        /// Box de voltige : cube de 1 000 m de côté (plancher de sécurité à 100 m en plus clair),
+        /// posé sur le sol, centré sur l'axe de voltige de Frontignan (zone 6860) si le vol s'y déroule,
+        /// sinon estimé à partir des routes du vol.
+        private func addAerobaticBox(samples: [FlightSample]) {
+            scene.rootNode.childNode(withName: "aerobaticBox", recursively: false)?.removeFromParentNode()
+            guard let reference, samples.count > 1 else { return }
+            let step = max(1, samples.count / 5_000)
+            let sampled = stride(from: 0, to: samples.count, by: step).map { samples[$0] }
+
+            // Axe de voltige de Frontignan (zone 6860) : centre 43°28'30"N 003°49'58"E, axe 050°/230°.
+            let frontignan = position(
+                latitude: 43 + 28.5 / 60, longitude: 3 + (49 + 58 / 60) / 60, altitude: 0, reference: reference
+            )
+            let frontignanCenter = SIMD2<Float>(Float(frontignan.x), Float(frontignan.z))
+            let flightCenter = sampled.reduce(SIMD2<Float>.zero) { sum, sample in
+                let point = trackPosition(for: sample, reference: reference)
+                return sum + SIMD2<Float>(Float(point.x), Float(point.z))
+            } / Float(sampled.count)
+            // Vol à moins de ~15 km de la zone (30 unités de scène) : on utilise la zone officielle.
+            let usesFrontignan = simd_distance(flightCenter, frontignanCenter) < 30
+
+            var axis = 50.0 * .pi / 180
+            var centerAlong: Float, centerAcross: Float
+            if !usesFrontignan {
+                // Hors Frontignan : axe dominant des routes (angle ×4 : figures parallèles ou
+                // perpendiculaires à l'axe), centre sur l'emprise horizontale du vol.
+                var sumSin = 0.0, sumCos = 0.0
+                for sample in sampled {
+                    let angle = sample.heading * .pi / 180 * 4
+                    sumSin += sin(angle)
+                    sumCos += cos(angle)
+                }
+                axis = atan2(sumSin, sumCos) / 4
+            }
+            let along = SIMD2<Float>(Float(sin(axis)), Float(-cos(axis)))
+            let across = SIMD2<Float>(-along.y, along.x)
+            if usesFrontignan {
+                centerAlong = simd_dot(frontignanCenter, along)
+                centerAcross = simd_dot(frontignanCenter, across)
+            } else {
+                var minAlong = Float.infinity, maxAlong = -Float.infinity
+                var minAcross = Float.infinity, maxAcross = -Float.infinity
+                for sample in sampled {
+                    let point = trackPosition(for: sample, reference: reference)
+                    let planar = SIMD2<Float>(Float(point.x), Float(point.z))
+                    let a = simd_dot(planar, along), c = simd_dot(planar, across)
+                    minAlong = min(minAlong, a); maxAlong = max(maxAlong, a)
+                    minAcross = min(minAcross, c); maxAcross = max(maxAcross, c)
+                }
+                centerAlong = (minAlong + maxAlong) / 2
+                centerAcross = (minAcross + maxAcross) / 2
+            }
+            let half: Float = 1 // 500 m, soit 1 unité de scène
+            let height: Float = 2 // 1 000 m
+            let floorHeight: Float = 0.2 // 100 m
+
+            func corner(_ a: Float, _ c: Float, _ y: Float) -> SCNVector3 {
+                let planar = along * (centerAlong + a * half) + across * (centerAcross + c * half)
+                return SCNVector3(SCNFloat(planar.x), SCNFloat(y), SCNFloat(planar.y))
+            }
+            let signs: [(Float, Float)] = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
+            let node = SCNNode()
+            node.name = "aerobaticBox"
+            let outline = PlatformColor.systemOrange.withAlphaComponent(0.8)
+            let floorColor = PlatformColor.systemOrange.withAlphaComponent(0.35)
+            for index in 0..<4 {
+                let (a0, c0) = signs[index]
+                let (a1, c1) = signs[(index + 1) % 4]
+                for y in [Float(0), height] {
+                    node.addChildNode(SCNNode(geometry: lineGeometry(
+                        from: corner(a0, c0, y), to: corner(a1, c1, y), color: outline)))
+                }
+                node.addChildNode(SCNNode(geometry: lineGeometry(
+                    from: corner(a0, c0, 0), to: corner(a0, c0, height), color: outline)))
+                node.addChildNode(SCNNode(geometry: lineGeometry(
+                    from: corner(a0, c0, floorHeight), to: corner(a1, c1, floorHeight), color: floorColor)))
+            }
             scene.rootNode.addChildNode(node)
         }
 
