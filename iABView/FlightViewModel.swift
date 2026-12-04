@@ -71,6 +71,8 @@ final class FlightViewModel {
     private let slowIndexInterval: TimeInterval = 0.25
     private(set) var isLoading = false
     private(set) var loadingProgress: Double = 0
+    /// Message d'étape pendant l'ouverture (ex. téléchargement iCloud) ; nil = « Chargement du vol… ».
+    private(set) var loadingMessage: String?
     private(set) var isUpdatingMETAR = false
     private(set) var hasBundleWriteAuthorization = false
     private(set) var metarUpdateMessage: String?
@@ -508,12 +510,28 @@ final class FlightViewModel {
         let generation = loadGeneration
         isLoading = true
         loadingProgress = 0
+        loadingMessage = "Vérification des fichiers iCloud…"
         errorMessage = nil
         let accessGranted = url.startAccessingSecurityScopedResource()
         let model = WeakFlightViewModel(self)
 
         let task = Task.detached(priority: .userInitiated) {
-            try FlightBundleLoader.load(from: url) { fraction in
+            // Éléments évincés vers iCloud : on lance leur téléchargement et on attend leur arrivée.
+            try await ICloudDownloader.ensureLocal(url) { progress in
+                Task { @MainActor in
+                    guard let model = model.value, model.loadGeneration == generation else { return }
+                    if progress.downloadedFiles < progress.totalFiles {
+                        model.loadingMessage = "Téléchargement depuis iCloud… (\(progress.downloadedFiles) / \(progress.totalFiles) fichiers)"
+                        model.loadingProgress = progress.fraction
+                    }
+                }
+            }
+            await MainActor.run {
+                guard model.value?.loadGeneration == generation else { return }
+                model.value?.loadingMessage = nil
+                model.value?.loadingProgress = 0
+            }
+            return try FlightBundleLoader.load(from: url) { fraction in
                 Task { @MainActor in
                     guard model.value?.loadGeneration == generation else { return }
                     model.value?.loadingProgress = fraction
@@ -542,6 +560,7 @@ final class FlightViewModel {
             }
             guard generation == loadGeneration else { return }
             isLoading = false
+            loadingMessage = nil
         }
     }
 

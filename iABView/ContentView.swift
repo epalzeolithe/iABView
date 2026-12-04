@@ -1012,7 +1012,7 @@ struct FlightWorkspace: View {
         if model.isLoading {
             VStack(spacing: 14) {
                 ProgressView(value: model.loadingProgress) {
-                    Text("Chargement du vol…")
+                    Text(model.loadingMessage ?? String(localized: "Chargement du vol…"))
                 } currentValueLabel: {
                     Text(model.loadingProgress, format: .percent.precision(.fractionLength(0)))
                 }
