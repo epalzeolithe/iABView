@@ -975,7 +975,7 @@ private struct FlightPathGScale: View {
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
                     LinearGradient(
-                        colors: LoadFactorColorScale.colors,
+                        stops: LoadFactorColorScale.gradientStops,
                         startPoint: .leading,
                         endPoint: .trailing
                     )

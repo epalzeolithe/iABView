@@ -9,18 +9,39 @@ import MapKit
 import SwiftUI
 
 /// Code couleur du facteur de charge, partagé par la jauge de la trajectoire 3D et le cadre vidéo.
-/// Les couleurs sont réparties uniformément de −2 g à +4 g, comme dans le dégradé de la jauge.
+/// Le vert est maintenu jusqu'à +1,2 g, puis passe au jaune, au rouge et au violet.
 enum LoadFactorColorScale {
-    static let colors: [Color] = [.blue, .cyan, .green, .yellow, .red, .purple]
     static let range: ClosedRange<Double> = -2...4
 
-    /// Couleur du dégradé à la position de `loadFactor` (interpolée entre les deux couleurs voisines).
+    /// Arrêts du dégradé (facteur de charge en g, couleur).
+    static let stops: [(g: Double, color: Color)] = [
+        (-2.0, .blue),
+        (-0.2, .cyan),
+        (0.5, .green),
+        (1.2, .green),
+        (2.4, .yellow),
+        (3.3, .red),
+        (4.0, .purple)
+    ]
+
+    /// Arrêts au format `Gradient` (positions normalisées de 0 à 1 sur l'échelle −2 g…+4 g).
+    static var gradientStops: [Gradient.Stop] {
+        stops.map {
+            Gradient.Stop(
+                color: $0.color,
+                location: ($0.g - range.lowerBound) / (range.upperBound - range.lowerBound)
+            )
+        }
+    }
+
+    /// Couleur du dégradé à la position de `loadFactor` (interpolée entre les deux arrêts voisins).
     static func color(for loadFactor: Double) -> Color {
-        let clamped = min(range.upperBound, max(range.lowerBound, loadFactor))
-        let position = (clamped - range.lowerBound) / (range.upperBound - range.lowerBound)
-            * Double(colors.count - 1)
-        let lower = min(colors.count - 2, Int(position))
-        return colors[lower].mix(with: colors[lower + 1], by: position - Double(lower))
+        let g = min(range.upperBound, max(range.lowerBound, loadFactor))
+        let upper = stops.firstIndex { $0.g >= g } ?? stops.count - 1
+        guard upper > 0 else { return stops[0].color }
+        let lo = stops[upper - 1]
+        let hi = stops[upper]
+        return lo.color.mix(with: hi.color, by: (g - lo.g) / (hi.g - lo.g))
     }
 }
 
