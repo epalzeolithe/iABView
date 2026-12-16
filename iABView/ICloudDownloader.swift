@@ -84,8 +84,11 @@ enum ICloudDownloader {
             let values = try? url.resourceValues(forKeys: Set(keys))
             if values?.isDirectory == true { continue }
             total += 1
+            // Statut nil : fichier local sans suivi de téléchargement (ex. dossier « détaché » d'iCloud Bureau/Documents) ;
+            // startDownloadingUbiquitousItem échouerait alors avec « n'existe pas » alors que le fichier est présent.
             guard values?.isUbiquitousItem == true,
-                  values?.ubiquitousItemDownloadingStatus != .current else { continue }
+                  let status = values?.ubiquitousItemDownloadingStatus,
+                  status != .current else { continue }
             if let error = values?.ubiquitousItemDownloadingError {
                 throw ICloudDownloadError.failed(file: name, reason: error.localizedDescription)
             }
