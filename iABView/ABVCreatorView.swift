@@ -16,6 +16,7 @@ struct ABVCreatorView: View {
     @AppStorage(ABVExport360.storageKey) private var export360 = false
     @AppStorage(ABVIncludeInsv.storageKey) private var includeInsv = false
     @AppStorage(ABVFGPXOptions.primaryGPSKey) private var fgpxPrimaryGPS = false
+    @AppStorage(ABVFGPXOptions.relativeTimeKey) private var fgpxRelativeTime = false
     @AppStorage("ABVCreator.overwriteExisting") private var overwriteExisting = false
     @State private var gyroflowTestResult: (succeeded: Bool, message: String)?
     @AppStorage(ABVGyroflowBinary.storageKey) private var gyroflowCustomPath = ""
@@ -317,6 +318,11 @@ struct ABVCreatorView: View {
                     && model.sources.contains(where: { $0.kind == .gpx || $0.kind == .nmea }) {
                     Toggle("RaceBox Mini S comme GPS principal", isOn: $fgpxPrimaryGPS)
                         .help("Le GPS du fichier .fgpx devient le GPS principal (colonnes gps_*) ; l'ancien GPS principal passe en GPS3.")
+                }
+
+                if model.sources.contains(where: { $0.kind == .fgpx }) {
+                    Toggle("Dates FGPX depuis start_utc + t_s relatif", isOn: $fgpxRelativeTime)
+                        .help("Ignore la colonne utc du .fgpx et date chaque ligne par start_utc + (t_s − premier t_s). À utiliser si la colonne utc est décalée (t_s qui ne part pas de 0) : l'avion reste alors immobile et les données RaceBox sont vides.")
                 }
 
                 HStack(spacing: 12) {

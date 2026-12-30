@@ -316,12 +316,19 @@ enum ABVIncludeInsv {
 /// Options liées à la source GPS3 (`.fgpx` de RaceBoxStudio).
 enum ABVFGPXOptions {
     static let primaryGPSKey = "ABVCreator.fgpxPrimaryGPS"
+    static let relativeTimeKey = "ABVCreator.fgpxRelativeTime"
     /// Nom du fichier source copié dans l'ABV.
     static let bundledFileName = "flight.fgpx"
 
     /// Le GPS3 devient le GPS principal ; l'ancien GPS principal passe en GPS3.
     static var usesAsPrimaryGPS: Bool {
         UserDefaults.standard.bool(forKey: primaryGPSKey)
+    }
+
+    /// Dates recalculées à partir de `start_utc` et du temps écoulé depuis le premier `t_s`, au lieu de la
+    /// colonne `utc` (pour les exports dont `t_s` ne part pas de 0, ce qui décale la colonne `utc`).
+    static var usesRelativeTime: Bool {
+        UserDefaults.standard.bool(forKey: relativeTimeKey)
     }
 }
 
@@ -716,6 +723,7 @@ final class ABVCreatorModel {
         let includeInsv = ABVIncludeInsv.stored
         let rawGyro = ABVRawGyro.stored
         let fgpxPrimaryGPS = ABVFGPXOptions.usesAsPrimaryGPS
+        let fgpxRelativeTime = ABVFGPXOptions.usesRelativeTime
         let previewOffset: TimeInterval? = isPreview ? Double(max(0, previewOffsetMinutes)) * 60 : nil
         saveLastSession()
         let token = ABVCreatorCancellationToken()
@@ -747,7 +755,7 @@ final class ABVCreatorModel {
                         accelerationSource: accelerationSource, integrationMethod: integrationMethod,
                         highResolution: highResolution, export360: export360, includeInsv: includeInsv,
                         rawGyro: rawGyro,
-                        fgpxPrimaryGPS: fgpxPrimaryGPS, cancellation: token
+                        fgpxPrimaryGPS: fgpxPrimaryGPS, fgpxRelativeTime: fgpxRelativeTime, cancellation: token
                     ) { update in
                         continuation.yield(update)
                     }
@@ -868,6 +876,7 @@ private enum ABVCreatorPipeline {
         includeInsv: Bool = false,
         rawGyro: Bool = false,
         fgpxPrimaryGPS: Bool = false,
+        fgpxRelativeTime: Bool = false,
         cancellation: ABVCreatorCancellationToken,
         progress: @escaping @Sendable (ABVCreatorProgress) -> Void
     ) throws -> CreationResult {
@@ -1133,7 +1142,7 @@ private enum ABVCreatorPipeline {
             var fgpxAlignment: (offset: Double, correlation: Double)?
             if let bundledFGPX {
                 announce("Chargement des données FGPX…")
-                fgpx = try loadFGPX(from: bundledFGPX)
+                fgpx = try loadFGPX(from: bundledFGPX, relativeTime: fgpxRelativeTime)
                 guard !fgpx.isEmpty else {
                     throw ABVCreatorError.invalidData("Le fichier FGPX ne contient aucun échantillon utilisable.")
                 }
@@ -1988,11 +1997,14 @@ private enum ABVCreatorPipeline {
     }
 
     /// Lit un .fgpx : CSV dont les lignes « # » sont des métadonnées, puis l'en-tête des colonnes.
-    nonisolated static func loadFGPX(from url: URL) throws -> [FGPXSample] {
+    /// `relativeTime` : dates = `start_utc` + temps écoulé depuis le premier `t_s`, au lieu de la colonne `utc`.
+    nonisolated static func loadFGPX(from url: URL, relativeTime: Bool = false) throws -> [FGPXSample] {
         let text = try String(contentsOf: url, encoding: .utf8)
         var startUTC: Date?
         var header: [String: Int]?
         var samples: [FGPXSample] = []
+        // Premier `t_s` lu, origine du temps relatif.
+        var firstSeconds: Double?
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let isoPlain = ISO8601DateFormatter()
@@ -2019,8 +2031,15 @@ private enum ABVCreatorPipeline {
                 return Double(fields[index])
             }
             // Date : colonne UTC, à défaut début du vol + temps relatif.
+            // Avec `relativeTime`, début du vol + temps écoulé depuis la première ligne en priorité : certains
+            // exports ont un `t_s` qui ne part pas de 0 (iTOW GPS brut) et une colonne `utc` (`start_utc + t_s`)
+            // décalée de plusieurs jours.
             var date: Date?
-            if let index = columns["utc"], fields.indices.contains(index), !fields[index].isEmpty {
+            if relativeTime, let startUTC, let seconds = value("t_s"), seconds.isFinite {
+                if firstSeconds == nil { firstSeconds = seconds }
+                date = startUTC.addingTimeInterval(seconds - (firstSeconds ?? seconds))
+            }
+            if date == nil, let index = columns["utc"], fields.indices.contains(index), !fields[index].isEmpty {
                 date = parseDate(String(fields[index]))
             }
             if date == nil, let startUTC, let seconds = value("t_s") {
