@@ -249,8 +249,18 @@ final class FlightViewModel {
     /// Décale le centre du HUD de `right` degrés vers la droite et `up` degrés vers le haut (0 : recentre).
     func nudgeHUDOffset(right: Double, up: Double) {
         hudOffset = (right == 0 && up == 0)
-            ? HUDOffset()
-            : HUDOffset(right: hudOffset.right + right, up: hudOffset.up + up)
+            ? HUDOffset(drift: hudOffset.drift)
+            : HUDOffset(right: hudOffset.right + right, up: hudOffset.up + up, drift: hudOffset.drift)
+        saveHUDOffset()
+    }
+
+    /// Gain de dérive du FPV (0,5 à 4, pas de 0,05) ; nil remet ×2 (défaut).
+    func setHUDDriftGain(_ gain: Double?) {
+        hudOffset.drift = gain.map { (max(0.5, min(4, $0)) * 20).rounded() / 20 } ?? HUDOffset.defaultDrift
+        saveHUDOffset()
+    }
+
+    private func saveHUDOffset() {
         guard let bundleURL else { return }
         let url = bundleURL.appendingPathComponent(Self.hudOffsetFileName)
         if hudOffset == HUDOffset() {

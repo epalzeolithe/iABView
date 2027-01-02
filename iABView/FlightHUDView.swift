@@ -8,6 +8,23 @@ struct HUDOffset: Equatable, Codable, Sendable {
     var right = 0.0
     /// Positif : le HUD est décalé vers le haut.
     var up = 0.0
+    /// Gain par défaut de la dérive du FPV.
+    static let defaultDrift = 2.0
+    /// Gain de dérive du FPV (1 = dérive mesurée entre le cap du nez et la route) ; > 1 l'accentue.
+    var drift = HUDOffset.defaultDrift
+
+    init(right: Double = 0, up: Double = 0, drift: Double = HUDOffset.defaultDrift) {
+        self.right = right
+        self.up = up
+        self.drift = drift
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        right = try c.decodeIfPresent(Double.self, forKey: .right) ?? 0
+        up = try c.decodeIfPresent(Double.self, forKey: .up) ?? 0
+        drift = try c.decodeIfPresent(Double.self, forKey: .drift) ?? HUDOffset.defaultDrift
+    }
 }
 
 /// Mode de calcul du réticule FPV.
@@ -26,6 +43,8 @@ struct HUDOffsetPad: View {
     let offset: HUDOffset
     /// Décalage demandé en degrés (vers la droite, vers le haut) ; (0, 0) remet le HUD au centre.
     let onNudge: (Double, Double) -> Void
+    /// Nouveau gain de dérive du FPV ; nil remet le gain par défaut (×2).
+    var onDrift: (Double?) -> Void = { _ in }
     private let step = 0.5
     @AppStorage(FPVMode.storageKey) private var fpvMode = FPVMode.spatial
 
@@ -50,6 +69,15 @@ struct HUDOffsetPad: View {
             Text(String(format: "%+.1f° %+.1f°", offset.right, offset.up))
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.white)
+            HStack(spacing: 3) {
+                button("minus", help: "Réduire la dérive du FPV") { onDrift(offset.drift - 0.1) }
+                Text(String(format: "dér. ×%.1f", offset.drift))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white)
+                    .onTapGesture { onDrift(nil) }
+                    .help("Toucher pour remettre ×2")
+                button("plus", help: "Augmenter la dérive du FPV") { onDrift(offset.drift + 0.1) }
+            }
         }
         .padding(6)
         .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
@@ -145,6 +173,7 @@ private struct FlightHUDRenderer {
     private let rightWing: SIMD3<Double>
     private let fpvMode: FPVMode
     private let fusedVelocity: SIMD3<Double>?
+    private let driftGain: Double
 
     private let main = Color.white
     private let green = Color(red: 0.25, green: 1, blue: 0.45)
@@ -158,6 +187,7 @@ private struct FlightHUDRenderer {
         fusedVelocity: SIMD3<Double>?, size: CGSize
     ) {
         self.fpvMode = fpvMode
+        driftGain = offset.drift
         self.fusedVelocity = fusedVelocity
         self.sample = sample
         self.engineRPM = engineRPM
@@ -201,6 +231,14 @@ private struct FlightHUDRenderer {
     private static func normalized(_ angle: Double) -> Double {
         var value = angle.truncatingRemainder(dividingBy: 2 * .pi)
         if value < 0 { value += 2 * .pi }
+        return value
+    }
+
+    /// Angle ramené dans ]−π, π].
+    private static func signedAngle(_ angle: Double) -> Double {
+        var value = angle.truncatingRemainder(dividingBy: 2 * .pi)
+        if value > .pi { value -= 2 * .pi }
+        if value <= -.pi { value += 2 * .pi }
         return value
     }
 
@@ -555,7 +593,9 @@ private struct FlightHUDRenderer {
     private func drawFlightPathVector(in context: inout GraphicsContext) {
         let groundSpeed = sample.speed / 3.6
         let climb = sample.verticalSpeed * 0.3048 / 60
-        let track = sample.heading * .pi / 180 - yawOffset
+        // Gain de dérive : l'écart route − cap du nez est multiplié par `driftGain` (cap du nez fixe).
+        let measuredTrack = sample.heading * .pi / 180 - yawOffset
+        let track = noseHeading + driftGain * Self.signedAngle(measuredTrack - noseHeading)
         let point: CGPoint
         let tangent: CGPoint
         let up: CGPoint
@@ -581,8 +621,15 @@ private struct FlightHUDRenderer {
         case .spatial:
             // Vecteur vitesse 3D (repère des gyros, z haut) : défini aussi à la verticale, où la route GPS ne l'est pas.
             // Fusionné avec l'accéléromètre quand il est disponible, GPS seul sinon.
-            let velocity3D = fusedVelocity
-                ?? SIMD3<Double>(groundSpeed * sin(track), groundSpeed * cos(track), climb)
+            var velocity3D = fusedVelocity
+                ?? SIMD3<Double>(groundSpeed * sin(measuredTrack), groundSpeed * cos(measuredTrack), climb)
+            if driftGain != 1 {
+                // Tourne la composante horizontale autour de la verticale de (gain − 1) × dérive.
+                let fusedTrack = atan2(velocity3D.x, velocity3D.y)
+                let extra = (driftGain - 1) * Self.signedAngle(fusedTrack - noseHeading)
+                let (s, c) = (sin(extra), cos(extra))
+                velocity3D = SIMD3<Double>(velocity3D.x * c + velocity3D.y * s, velocity3D.y * c - velocity3D.x * s, velocity3D.z)
+            }
             let speed3D = simd_length(velocity3D)
             guard speed3D > 15 / 3.6 else { return }
             let velocity = velocity3D / speed3D

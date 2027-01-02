@@ -1547,7 +1547,7 @@ struct FlightWorkspace: View {
         .overlay(alignment: .bottomLeading) {
             if frontVideoShowsHUD {
                 ObservationScope {
-                    HUDOffsetPad(offset: model.hudOffset) { right, up in model.nudgeHUDOffset(right: right, up: up) }
+                    HUDOffsetPad(offset: model.hudOffset, onNudge: { right, up in model.nudgeHUDOffset(right: right, up: up) }, onDrift: { model.setHUDDriftGain($0) })
                         .padding(10)
                 }
             }
